@@ -116,6 +116,37 @@ describe('downloadFile', () => {
     expect(same(data, CONTENT)).toBe(true);
   });
 
+  it.each([
+    ['unknown', undefined],
+    ['known', CONTENT.length]
+  ])('fails a partial download of %s size stopped during its last read', async (_, expectedSize) => {
+    const device = new FakeDevice((command, seq) =>
+      command === TRANSFER_FILE ? [transferFrames(seq, CONTENT.slice(0, 2 * 8180))] : []
+    );
+    let stop = false;
+    const download = downloadFile(asUsb(device), NAME, { expectedSize, shouldAbort: () => stop });
+    download.catch(() => {});
+    // 1.1 s of preparation, then the last of three silent 2 s reads starts at 5.3 s.
+    await vi.advanceTimersByTimeAsync(6000);
+    stop = true;
+    await expect(settle(download)).rejects.toThrow('Download stopped');
+  });
+
+  it('keeps a file that was already complete when it was stopped', async () => {
+    const device = new FakeDevice((command, seq) =>
+      command === TRANSFER_FILE ? [transferFrames(seq, CONTENT)] : []
+    );
+    let stop = false;
+    const data = await settle(
+      downloadFile(asUsb(device), NAME, {
+        expectedSize: CONTENT.length,
+        shouldAbort: () => stop,
+        onProgress: ({ bytesReceived }) => (stop = bytesReceived === CONTENT.length)
+      })
+    );
+    expect(same(data, CONTENT)).toBe(true);
+  });
+
   it('keeps overlapping operations on one device apart', async () => {
     const files = new Map([
       ['a.hda', CONTENT],
@@ -217,16 +248,36 @@ describe('listFiles', () => {
     expect(await settle(listFiles(asUsb(device)))).toEqual([{ name: NAME, size: 6000 }]);
   });
 
-  it('finishes the frame it is in when a long list reaches the size cap', async () => {
-    const names = Array.from({ length: 1000 }, (_, i) => `2026Dec03-150138-Rec${i + 100}.hda`);
-    const body = new Uint8Array(names.flatMap((n) => Array.from(fileListBody(n, 6000))));
+  it.each([
+    ['in one burst', 4000, (frames: Uint8Array[]) => [new Uint8Array(Buffer.concat(frames))]],
+    ['frame by frame', 4000, (frames: Uint8Array[]) => frames],
+    ['in many tiny frames', 100, (frames: Uint8Array[]) => frames],
+    ['with empty packets in between', 4000, (frames: Uint8Array[]) => frames.flatMap((f) => [f, new Uint8Array(0)])]
+  ])('returns every entry of a long list sent %s', async (_, frameSize, toWrites) => {
+    const entries = Array.from({ length: 1000 }, (_, i) => fileListBody(`2026Dec03-150138-Rec${i + 100}.hda`, 6000));
+    const body = new Uint8Array(Buffer.concat(entries));
     const device = new FakeDevice((command, seq) => {
-      const frames: number[] = [];
-      for (let i = 0; i < body.length; i += 4000) {
-        frames.push(...frame(command, seq, body.slice(i, i + 4000)));
+      const frames: Uint8Array[] = [];
+      for (let i = 0; i < body.length; i += frameSize) {
+        frames.push(frame(command, seq, body.slice(i, i + frameSize)));
       }
-      return [new Uint8Array(frames)];
+      return toWrites(frames);
     });
     expect(await settle(listFiles(asUsb(device)))).toHaveLength(1000);
+  });
+
+  it('fails when a transfer fails partway, and works again afterwards', async () => {
+    const body = fileListBody(NAME, 6000);
+    const other = fileListBody('2026Dec01-120000-Rec50.hda', 5000);
+    const device = new FakeDevice((command, seq) => [frame(command, seq, body), frame(command, seq, other)]);
+    const transferIn = device.transferIn.bind(device);
+    let reads = 0;
+    device.transferIn = (endpoint, size) =>
+      ++reads === 2
+        ? Promise.resolve({ status: 'stall' } as USBInTransferResult)
+        : transferIn(endpoint, size);
+
+    await expect(settle(listFiles(asUsb(device)))).rejects.toThrow('USB transfer failed: stall');
+    expect(await settle(listFiles(asUsb(device)))).toHaveLength(2);
   });
 });

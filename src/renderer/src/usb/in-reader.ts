@@ -13,6 +13,7 @@ const pendingReads = new WeakMap<USBDevice, Promise<USBInTransferResult>>();
  * Read the next transfer, or null if nothing arrives within `timeoutMs`.
  * An empty array means the device sent a zero-length packet. `size` is only a
  * hint: a read left over from an earlier timeout keeps its original size.
+ * Throws if the transfer fails.
  */
 export async function readIn(
   device: USBDevice,
@@ -40,6 +41,8 @@ export async function readIn(
   if (!result) return null;
 
   pendingReads.delete(device);
+  // A stalled endpoint keeps answering at once, with no data.
+  if (result.status !== 'ok') throw new Error(`USB transfer failed: ${result.status}`);
   const { data } = result;
   return data
     ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()

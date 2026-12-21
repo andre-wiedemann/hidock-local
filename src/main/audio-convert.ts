@@ -8,27 +8,30 @@ const OGG_END_OF_STREAM = 0x04;
 
 /**
  * Length of an Ogg Opus recording: its last page holds the end position in
- * 48 kHz samples. Throws unless whole pages run from the first byte up to one
- * marked as the end of the stream. What follows that page is the device's
- * trailer.
+ * 48 kHz samples. Throws unless whole, consecutively numbered pages run from
+ * the first byte up to one marked as the end of the stream. What follows that
+ * page is the device's trailer.
  */
 function opusDurationSec(ogg: Uint8Array): number {
   const buf = Buffer.from(ogg.buffer, ogg.byteOffset, ogg.byteLength);
   let lastPage = -1;
+  let pageCount = 0;
   let pos = 0;
   // Step from page to page: 'OggS' can also occur inside audio or the trailer.
   while (
     pos + OGG_PAGE_HEADER_LEN <= buf.length &&
-    buf.toString('latin1', pos, pos + 4) === 'OggS'
+    buf.toString('latin1', pos, pos + 4) === 'OggS' &&
+    buf.readUInt32LE(pos + 18) === pageCount
   ) {
     lastPage = pos;
+    pageCount++;
     const bodyStart = pos + OGG_PAGE_HEADER_LEN + buf[pos + 26];
     pos = buf
       .subarray(pos + OGG_PAGE_HEADER_LEN, bodyStart)
       .reduce((end, segmentLen) => end + segmentLen, bodyStart);
   }
   if (lastPage < 0 || pos > buf.length || !(buf[lastPage + 5] & OGG_END_OF_STREAM)) {
-    throw new Error('MP3 conversion failed: the recording is damaged or its end is missing');
+    throw new Error('MP3 conversion failed: part of the recording is missing or damaged');
   }
   return Number(buf.readBigInt64LE(lastPage + 6)) / 48_000;
 }
@@ -64,7 +67,7 @@ export async function oggToMp3(ogg: Uint8Array): Promise<Uint8Array> {
     proc.on('close', (code) => {
       const fail = (reason: string): void => reject(new Error(`MP3 conversion failed: ${reason}`));
       // ffmpeg skips damaged parts and still exits 0, leaving a shorter file.
-      // It logs most damage, but not a missing page, so check the length too.
+      // It normally logs that; the length check catches what it doesn't.
       if (code !== 0 || stderr) return fail(stderr.trim() || `ffmpeg exited with code ${code}`);
       const mp3 = Buffer.concat(out);
       const actual = mp3.length / MP3_BYTES_PER_SEC;

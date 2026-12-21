@@ -81,7 +81,7 @@ export async function listFiles(device: ClaimedDevice): Promise<ParsedFileEntry[
   // (the legacy compat behavior) collides with init's seq=1-7 and
   // appears to put the device into the truncated-response state.
   const response = await exclusive(device, () =>
-    sendCmd(device, CMD_QUERY_FILE_LIST, null, { multiFrame: true, readSize: 32768 })
+    sendCmd(device, CMD_QUERY_FILE_LIST, null, { multiFrame: true })
   );
   return parseFileListResponse(response);
 }
@@ -190,6 +190,8 @@ async function transferFile(
     if (chunkBytes > 0) options.onProgress?.({ bytesReceived: received, chunkBytes });
   }
 
+  // Stopped during the last read. A file that is already complete is kept.
+  if (received !== expected && options.shouldAbort?.()) throw new Error('Download stopped');
   if (received === 0) throw new Error('No data received');
   if (expected > 0 && received !== expected) {
     throw new Error(`Size mismatch: got ${received} bytes, expected ${expected}`);

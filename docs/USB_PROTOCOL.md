@@ -70,7 +70,7 @@ Lists recordings on the device.
 TX: 12 34 00 04 <seq:4> 00 00 00 00
 ```
 
-The response can span multiple frames (typically up to 32 KB total for ~250 entries), each with its own 12-byte header. Match the sequence number of every frame, not only the first. Read until the device stops sending: a short read isn't the end.
+The response can span multiple frames (typically up to 32 KB total for ~250 entries), each with its own 12-byte header. Match the sequence number of every frame, not only the first. Read until the device stops sending: neither a short read nor an empty packet is the end.
 
 The joined bodies are a stream of variable-length records. See §4 for the record layout.
 
@@ -110,26 +110,31 @@ TX:  12 34 00 05 <seq:4> <filename length:4> <filename bytes>
 
 ### 3.4 Storage info — `0x00 0x10`
 
-Reports used and total storage capacity. **Send `STORAGE_INIT` first** (see §3.5), then this command.
+Reports used and total storage capacity (`READ_CARD_INFO`).
 
 ```
-TX prep:  12 34 10 04 <seq:4> 00 00 00 00   (STORAGE_INIT)
-TX:       12 34 00 10 <seq:4> 00 00 00 00   (STORAGE_INFO)
+TX:  12 34 00 10 <seq:4> 00 00 00 00
 ```
 
 Response: 12-byte header + 28-byte payload (see §4.3 for layout).
 
-If the device returns no data (sometimes happens after rapid command sequences), retry up to 3 times with `STORAGE_INIT` re-sent each round and a 250 ms wait between attempts.
+### 3.5 Battery status — `0x10 0x04`
 
-### 3.5 Storage init — `0x10 0x04`
-
-Required priming command before storage info.
+Reports charge state, percentage and voltage (`GET_BATTERY_STATUS`). Older versions of this document called it `STORAGE_INIT` and required it before storage info; the two are unrelated.
 
 ```
 TX:  12 34 10 04 <seq:4> 00 00 00 00
 ```
 
-The response (if any) can be ignored; the side effect of this command is what matters.
+Response: 12-byte header, then:
+
+```
+offset   size   description
+------   ----   -----------------------------------------------------------
+0        1      Status: 0 = idle, 1 = charging, anything else = full
+1        1      Battery percentage, 0-100
+2..5     4      Voltage in microvolts, big-endian uint32
+```
 
 ---
 
@@ -236,6 +241,6 @@ Things this doc doesn't cover because we haven't needed them yet:
 - The exact format of the device-info response payload (`0x00 0x01`)
 - Field B in the file-list record (currently believed to be a timestamp)
 - The 11-byte hash field in file-list records
-- Any commands beyond the four documented above
+- Any commands beyond those documented above
 
 PRs adding any of these (with verified bytes) are welcome.

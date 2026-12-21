@@ -9,10 +9,11 @@ function ffmpeg(args: string[], input?: Uint8Array): { stdout: Buffer; stderr: s
 }
 
 /** A 3 s Opus file laid out like a device recording, trailer included. */
-function recording(): Buffer {
+function recording(pageMs = 1000): Buffer {
   const opus = ffmpeg([
     '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
-    '-ac', '1', '-c:a', 'libopus', '-b:a', '16k', '-f', 'ogg', 'pipe:1'
+    '-ac', '1', '-c:a', 'libopus', '-b:a', '16k',
+    '-page_duration', String(pageMs * 1000), '-f', 'ogg', 'pipe:1'
   ]).stdout;
   return Buffer.concat([opus, Buffer.from('HiDockVM\0\0\0\0')]);
 }
@@ -40,14 +41,19 @@ describe('oggToMp3', () => {
     const intact = recording();
     // Pages 0 and 1 are headers; page 3 is in the middle of the audio.
     const page = pageOffsets(intact)[3];
-    const next = pageOffsets(intact)[4];
 
     const damaged = Buffer.from(intact);
     damaged[page + 200] ^= 0xff;
     await expect(oggToMp3(damaged)).rejects.toThrow('MP3 conversion failed');
 
-    const missing = Buffer.concat([intact.subarray(0, page), intact.subarray(next)]);
-    await expect(oggToMp3(missing)).rejects.toThrow('got 2.0 s of audio, expected 3.0 s');
+    // Down to one 20 ms packet, too short to show in the length of the MP3.
+    for (const pageMs of [1000, 100, 20]) {
+      const whole = recording(pageMs);
+      await expect(oggToMp3(whole), `${pageMs} ms pages, whole`).resolves.toBeDefined();
+      const [, , , from, to] = pageOffsets(whole);
+      const missing = Buffer.concat([whole.subarray(0, from), whole.subarray(to)]);
+      await expect(oggToMp3(missing), `${pageMs} ms page missing`).rejects.toThrow('missing or damaged');
+    }
   });
 
   it('rejects a recording cut off anywhere before its end', async () => {
@@ -63,7 +69,7 @@ describe('oggToMp3', () => {
       'inside the last page header': intact.subarray(0, last + 8),
       'inside the last page body': intact.subarray(0, last + 40)
     })) {
-      await expect(oggToMp3(cut), name).rejects.toThrow('its end is missing');
+      await expect(oggToMp3(cut), name).rejects.toThrow('missing or damaged');
     }
   });
 

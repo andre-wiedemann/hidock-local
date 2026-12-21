@@ -103,11 +103,11 @@ export function buildCommand(
 export type ClaimedDevice = USBDevice;
 
 interface SendCommandOpts {
-  /** Bytes to read back from IN endpoint. Default 512. */
+  /** Bytes to read back from IN endpoint. Default 512. Not used with `multiFrame`. */
   readSize?: number;
-  /** Single-read response timeout in ms. Default 3000. */
+  /** Response timeout in ms. Default 3000. Not used with `multiFrame`. */
   timeoutMs?: number;
-  /** If true, join frames until the device goes quiet or `readSize` is reached. */
+  /** If true, join frames until the device stops sending. */
   multiFrame?: boolean;
 }
 
@@ -130,7 +130,7 @@ export async function sendCmd(
   await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, packet as BufferSource);
 
   if (opts.multiFrame) {
-    return readMultipleFrames(device, command, sequence, readSize);
+    return readMultipleFrames(device, command, sequence);
   }
 
   const deadline = Date.now() + timeoutMs;
@@ -155,13 +155,12 @@ export async function sendCmd(
 /**
  * Read a response that spans several frames, and return it as a single one:
  * the first 12 bytes stand in for the header, the rest is the joined bodies.
- * Throws if the response breaks off within a frame.
+ * Throws if a transfer fails or the response breaks off within a frame.
  */
 async function readMultipleFrames(
   device: ClaimedDevice,
   command: number,
-  sequence: number,
-  readSize: number
+  sequence: number
 ): Promise<Uint8Array | null> {
   // Drops late responses to earlier requests, wherever they arrive.
   const frames = new FrameCollector(command, sequence);
@@ -170,36 +169,19 @@ async function readMultipleFrames(
   // Always a whole number of USB packets: the read left over at the end of
   // the response is reused by the next command, and an odd size would overflow.
   const TRANSFER_SIZE = 16384;
-  // 32 attempts × 16 KB = 512 KB ceiling, with margin for short reads.
-  const MAX_ATTEMPTS = 32;
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    if (totalBytes >= readSize && !frames.hasUnfinishedFrame) break;
-    try {
-      // First read gets a longer window because the device may take a
-      // beat to assemble the response. Subsequent reads use 3s — the
-      // older 1s budget would cut off mid-list when the device's flash
-      // scan paused, dropping tail entries silently.
-      const chunk = await readIn(
-        device,
-        HIDOCK_P1_IN_ENDPOINT,
-        TRANSFER_SIZE,
-        attempt === 0 ? 5000 : 3000
-      );
-      if (!chunk || chunk.length === 0) break;
-
-      for (const body of frames.push(chunk)) {
-        bodies.push(body);
-        totalBytes += body.length;
-      }
-
-      // Don't break on short reads — the device sometimes fragments the
-      // response into <512-byte trailing pieces while there's still data
-      // queued up. Rely on timeouts and the empty-data branch above to
-      // detect the actual end of the response.
-    } catch {
-      // Transfer error — treat as end-of-response.
-      break;
+  // First read gets a longer window because the device may take a beat to
+  // assemble the response. Subsequent reads use 3s — the older 1s budget
+  // would cut off mid-list when the device's flash scan paused, dropping
+  // tail entries silently.
+  for (let timeoutMs = 5000; ; timeoutMs = 3000) {
+    const chunk = await readIn(device, HIDOCK_P1_IN_ENDPOINT, TRANSFER_SIZE, timeoutMs);
+    // Only silence ends the response. Short reads and empty packets also
+    // occur while there's still data queued up.
+    if (!chunk) break;
+    for (const body of frames.push(chunk)) {
+      bodies.push(body);
+      totalBytes += body.length;
     }
   }
 
