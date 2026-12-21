@@ -266,6 +266,18 @@ describe('listFiles', () => {
     expect(await settle(listFiles(asUsb(device)))).toHaveLength(1000);
   });
 
+  it('returns every entry when the device pauses between frames', async () => {
+    // Longer in total than any single wait, so each frame has to extend it.
+    const names = Array.from({ length: 6 }, (_, i) => `2026Dec03-150138-Rec${i + 10}.hda`);
+    const device = new FakeDevice((command, seq) => {
+      names.forEach((name, i) =>
+        setTimeout(() => device.send(frame(command, seq, fileListBody(name, 6000)), new Uint8Array(0)), i * 2000)
+      );
+      return [];
+    });
+    expect(await settle(listFiles(asUsb(device)))).toHaveLength(names.length);
+  });
+
   it('fails when a transfer fails partway, and works again afterwards', async () => {
     const body = fileListBody(NAME, 6000);
     const other = fileListBody('2026Dec01-120000-Rec50.hda', 5000);
@@ -279,5 +291,46 @@ describe('listFiles', () => {
 
     await expect(settle(listFiles(asUsb(device)))).rejects.toThrow('USB transfer failed: stall');
     expect(await settle(listFiles(asUsb(device)))).toHaveLength(2);
+  });
+});
+
+describe('a device that keeps sending empty packets', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  /**
+   * For a minute, every read finds an empty packet waiting behind any real
+   * data. Only the clock moves, so no read ever loses to its timeout.
+   */
+  function floodedDevice(respond: ConstructorParameters<typeof FakeDevice>[0]): USBDevice {
+    const device = new FakeDevice(respond);
+    const transferIn = device.transferIn.bind(device);
+    const end = Date.now() + 60_000;
+    device.transferIn = (endpoint, size) => {
+      if (Date.now() < end) {
+        vi.setSystemTime(Date.now() + 10);
+        device.send(new Uint8Array(0));
+      }
+      return transferIn(endpoint, size);
+    };
+    return asUsb(device);
+  }
+
+  it.each<[string, (usb: USBDevice) => Promise<unknown>, unknown]>([
+    ['file list', listFiles, []],
+    ['storage reading', getStorageInfo, null],
+    ['download', (usb) => downloadFile(usb, NAME).catch((err: Error) => err.message), 'No data received']
+  ])('does not hold up a %s', async (_, operation, result) => {
+    const start = Date.now();
+    expect(await settle(operation(floodedDevice(() => [])))).toEqual(result);
+    expect(Date.now() - start).toBeLessThan(10_000);
+  });
+
+  it('still returns the file list, and the next one too', async () => {
+    const usb = floodedDevice((command, seq) => [frame(command, seq, fileListBody(NAME, 6000))]);
+    const start = Date.now();
+    expect(await settle(listFiles(usb))).toEqual([{ name: NAME, size: 6000 }]);
+    expect(await settle(listFiles(usb))).toEqual([{ name: NAME, size: 6000 }]);
+    expect(Date.now() - start).toBeLessThan(10_000);
   });
 });

@@ -145,6 +145,9 @@ export async function sendCmd(
       if (!response) return null;
       // Skip a late response to an earlier request that had timed out.
       if (isResponseTo(response, command, sequence)) return response;
+      // readIn's timeout alone isn't enough: a read that completes at once
+      // beats even an expired one.
+      if (Date.now() >= deadline) return null;
     }
   } catch {
     // Treat transfer errors as no-data; the caller may retry.
@@ -170,15 +173,24 @@ async function readMultipleFrames(
   // the response is reused by the next command, and an odd size would overflow.
   const TRANSFER_SIZE = 16384;
 
-  // First read gets a longer window because the device may take a beat to
-  // assemble the response. Subsequent reads use 3s — the older 1s budget
-  // would cut off mid-list when the device's flash scan paused, dropping
-  // tail entries silently.
-  for (let timeoutMs = 5000; ; timeoutMs = 3000) {
-    const chunk = await readIn(device, HIDOCK_P1_IN_ENDPOINT, TRANSFER_SIZE, timeoutMs);
-    // Only silence ends the response. Short reads and empty packets also
-    // occur while there's still data queued up.
+  // The first data gets a longer window because the device may take a beat to
+  // assemble the response. After that it's 3s — the older 1s budget would cut
+  // off mid-list when the device's flash scan paused, dropping tail entries
+  // silently.
+  let deadline = Date.now() + 5000;
+  for (;;) {
+    const chunk = await readIn(
+      device,
+      HIDOCK_P1_IN_ENDPOINT,
+      TRANSFER_SIZE,
+      Math.max(0, deadline - Date.now())
+    );
+    // Only a lack of data ends the response. Short reads and empty packets
+    // also occur while there's still data queued up, but empty packets don't
+    // extend the wait: a device that keeps sending them would never finish.
     if (!chunk) break;
+    if (chunk.length > 0) deadline = Date.now() + 3000;
+    else if (Date.now() >= deadline) break;
     for (const body of frames.push(chunk)) {
       bodies.push(body);
       totalBytes += body.length;
