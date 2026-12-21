@@ -23,7 +23,6 @@ import {
   ParsedFileEntry,
   StorageCapacity,
   parseFileListResponse,
-  stripFileListChunkHeaders,
   tryInterpretBattery,
   tryInterpretStorage
 } from './parsers.js';
@@ -82,21 +81,9 @@ export async function listFiles(device: ClaimedDevice): Promise<ParsedFileEntry[
   // (the legacy compat behavior) collides with init's seq=1-7 and
   // appears to put the device into the truncated-response state.
   const response = await exclusive(device, () =>
-    sendCmd(device, CMD_QUERY_FILE_LIST, null, { multiChunk: true, readSize: 32768 })
+    sendCmd(device, CMD_QUERY_FILE_LIST, null, { multiFrame: true, readSize: 32768 })
   );
-  if (!response || response.length <= 12) return [];
-
-  // Device fragments the file list across multiple ~4KB chunks, each
-  // prefixed with a 12-byte `12 34 00 04 ...` header. The first one is
-  // the outer response (we slice it off below); the rest get spliced
-  // into the data — including mid-filename for unlucky records that
-  // straddle a chunk boundary. Strip all of them before parsing.
-  const cleanPayload = stripFileListChunkHeaders(response.slice(12));
-  // Re-prepend a 12-byte stub so parseFileListResponse's `.slice(12)`
-  // works the same way as before.
-  const cleaned = new Uint8Array(12 + cleanPayload.length);
-  cleaned.set(cleanPayload, 12);
-  return parseFileListResponse(cleaned);
+  return parseFileListResponse(response);
 }
 
 /**
@@ -145,8 +132,8 @@ export interface DownloadOptions {
  * Download a single recording's bytes, exactly as stored on the device: Ogg
  * Opus or MP3 depending on firmware — see DEVICE_NOTES.md.
  *
- * Throws rather than returning a partial file if the download is stopped, or
- * ends before `expectedSize` bytes arrived.
+ * Throws rather than returning a partial file if the download is stopped,
+ * ends before `expectedSize` bytes arrived, or breaks off within a frame.
  */
 export function downloadFile(
   device: ClaimedDevice,
@@ -206,6 +193,9 @@ async function transferFile(
   if (received === 0) throw new Error('No data received');
   if (expected > 0 && received !== expected) {
     throw new Error(`Size mismatch: got ${received} bytes, expected ${expected}`);
+  }
+  if (expected === 0 && frames.hasUnfinishedFrame) {
+    throw new Error(`Download incomplete: it broke off after ${received} bytes`);
   }
 
   const out = new Uint8Array(received);

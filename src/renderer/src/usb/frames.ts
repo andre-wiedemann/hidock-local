@@ -42,6 +42,11 @@ export class FrameCollector {
     private readonly sequence: number
   ) {}
 
+  /** True if the bytes received so far end partway through a frame. */
+  get hasUnfinishedFrame(): boolean {
+    return this.buffer.length > 0;
+  }
+
   /** Add received bytes; returns the matching bodies completed by them. */
   push(chunk: Uint8Array): Uint8Array[] {
     const buf = new Uint8Array(this.buffer.length + chunk.length);

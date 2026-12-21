@@ -27,8 +27,7 @@ export interface ParsedFileEntry {
  *   [4B field B]
  *   [1B unknown]
  *
- * The size offset is `filename_end + 1` and is **big-endian** — the rest of
- * the protocol is little-endian, so this is easy to get wrong.
+ * The size offset is `filename_end + 1` and is **big-endian**.
  *
  * Verified bytes (2026-05):
  *   Rec25 size = 02 4e 7f 6c BE = 0x024E7F6C = 38,766,956 bytes
@@ -144,42 +143,4 @@ export function tryInterpretStorage(payload: Uint8Array): StorageCapacity | null
     };
   }
   return null;
-}
-
-/**
- * Strip 12-byte chunk headers from an assembled FILE_LIST response.
- * The device fragments the file list across multiple "chunks", each
- * prefixed with `12 34 00 04 <seq:4> <bodyLen:4>`. The first such
- * header is the outer response (caller already slices that off with
- * `.slice(12)`); the rest get spliced INTO the data — including
- * mid-filename for the unlucky record straddling a chunk boundary.
- *
- * Matches by cmd code only (0x12 0x34 0x00 0x04). False-positive risk on
- * random bytes is ~1/2³² per offset; negligible against 12 KB.
- */
-export function stripFileListChunkHeaders(payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(payload.length);
-  let outIdx = 0;
-  let lastEnd = 0;
-  let i = 0;
-  while (i <= payload.length - 12) {
-    if (
-      payload[i] === 0x12 && payload[i + 1] === 0x34 &&
-      payload[i + 2] === 0x00 && payload[i + 3] === 0x04
-    ) {
-      if (i > lastEnd) {
-        out.set(payload.subarray(lastEnd, i), outIdx);
-        outIdx += i - lastEnd;
-      }
-      i += 12;
-      lastEnd = i;
-    } else {
-      i++;
-    }
-  }
-  if (lastEnd < payload.length) {
-    out.set(payload.subarray(lastEnd), outIdx);
-    outIdx += payload.length - lastEnd;
-  }
-  return out.slice(0, outIdx);
 }

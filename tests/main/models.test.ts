@@ -1,3 +1,4 @@
+import type { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type ServerResponse } from 'node:http';
@@ -15,7 +16,12 @@ const MODEL = {
   sha256: createHash('sha256').update(CONTENT).digest('hex')
 };
 
-const env = vi.hoisted(() => ({ dir: '', url: '', onHashStart: (): void => {} }));
+const env = vi.hoisted(() => ({
+  dir: '',
+  url: '',
+  onHashStart: (): void => {},
+  onSpawn: (): void => {}
+}));
 
 vi.mock('electron', () => ({ app: { getPath: () => env.dir } }));
 vi.mock('../../src/main/whisper/catalog', () => ({
@@ -36,9 +42,21 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// Runs the real processes; only reports that one was started.
+vi.mock('node:child_process', async (importOriginal) => {
+  const childProcess = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...childProcess,
+    spawn: (...args: Parameters<typeof spawn>) => {
+      env.onSpawn();
+      return childProcess.spawn(...args);
+    }
+  };
+});
+
 const { cancelDownload, downloadModel, isDownloading } = await import('../../src/main/whisper/download');
 const { deleteModel } = await import('../../src/main/whisper/models');
-const { transcribe } = await import('../../src/main/whisper/transcribe');
+const { cancelTranscribe, transcribe } = await import('../../src/main/whisper/transcribe');
 
 describe('model files', () => {
   let server: Server;
@@ -50,6 +68,7 @@ describe('model files', () => {
   beforeEach(async () => {
     env.dir = await mkdtemp(join(tmpdir(), 'hidock-models-'));
     env.onHashStart = () => {};
+    env.onSpawn = () => {};
     modelFile = join(env.dir, 'models', 'ggml-tiny.bin');
     stalled = [];
     stall = false;
@@ -100,18 +119,39 @@ describe('model files', () => {
     expect(await readdir(join(env.dir, 'models'))).toEqual([]);
   });
 
+  /** Transcribe a file that isn't audio, so whisper-cli is never reached. */
+  async function run(): Promise<unknown> {
+    const audioPath = join(env.dir, 'audio.mp3');
+    await writeFile(audioPath, 'not audio');
+    return transcribe(
+      { requestId: 'r1', audioPath, modelName: 'tiny', formats: ['txt'], basePath: join(env.dir, 'audio') },
+      () => {}
+    );
+  }
+
+  it('a transcription cancelled before decoding starts no further process', async () => {
+    await downloadModel('tiny', () => {});
+    let spawned = 0;
+
+    env.onHashStart = () => cancelTranscribe('r1');
+    env.onSpawn = () => void spawned++;
+    await expect(run()).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(spawned, 'processes started after cancelling the model check').toBe(0);
+
+    env.onHashStart = () => {};
+    env.onSpawn = () => {
+      spawned++;
+      cancelTranscribe('r1');
+    };
+    await expect(run()).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(spawned, 'only the duration probe').toBe(1);
+  });
+
   it('a damaged model is refused until it is deleted and downloaded again', async () => {
     const damaged = Buffer.from(CONTENT);
     damaged[1000] ^= 0xff;
     await mkdir(join(env.dir, 'models'));
     await writeFile(modelFile, damaged);
-    const audioPath = join(env.dir, 'audio.mp3');
-    await writeFile(audioPath, 'not audio');
-    const run = (): Promise<unknown> =>
-      transcribe(
-        { requestId: 'r1', audioPath, modelName: 'tiny', formats: ['txt'], basePath: join(env.dir, 'audio') },
-        () => {}
-      );
 
     await expect(run()).rejects.toThrow('Tiny model file is damaged. Delete it');
 

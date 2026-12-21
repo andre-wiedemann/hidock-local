@@ -77,6 +77,22 @@ describe('downloadFile', () => {
     ).rejects.toThrow(`Size mismatch: got 8180 bytes, expected ${CONTENT.length}`);
   });
 
+  it('fails when the transfer breaks off within a frame and the size is unknown', async () => {
+    let cut = 500;
+    const device = new FakeDevice((command, seq) => {
+      if (command !== TRANSFER_FILE) return [];
+      const stream = transferFrames(seq, CONTENT);
+      return [stream.slice(0, stream.length - cut)];
+    });
+    // Within the last body, then within the last header.
+    await expect(settle(downloadFile(asUsb(device), NAME))).rejects.toThrow('Download incomplete');
+    cut = 1234 + 5;
+    await expect(settle(downloadFile(asUsb(device), NAME))).rejects.toThrow('Download incomplete');
+
+    cut = 0;
+    expect(same(await settle(downloadFile(asUsb(device), NAME)), CONTENT)).toBe(true);
+  });
+
   it('rejects a stopped download and keeps its leftover frames out of the next one', async () => {
     const other = CONTENT.map((b) => b ^ 0xff);
     const contents = [other, CONTENT];
@@ -169,5 +185,48 @@ describe('late responses', () => {
     const usb = lateDevice(FILE_LIST, fileListBody(old, 5000), fileListBody(NAME, 6000));
     expect(await settle(listFiles(usb))).toEqual([]);
     expect(await settle(listFiles(usb))).toEqual([{ name: NAME, size: 6000 }]);
+  });
+
+  it('are not mixed into a file list that has already started', async () => {
+    const old = frame(FILE_LIST, 0, fileListBody('2026Dec01-120000-Rec50.hda', 5000));
+    const body = fileListBody(NAME, 6000);
+    const usb = asUsb(
+      new FakeDevice((command, seq) => [
+        frame(command, seq, body.slice(0, 20)),
+        old,
+        // Also when it shares a transfer with the rest of the current list.
+        new Uint8Array([...old, ...frame(command, seq, body.slice(20)), ...old])
+      ])
+    );
+    expect(await settle(listFiles(usb))).toEqual([{ name: NAME, size: 6000 }]);
+  });
+});
+
+describe('listFiles', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  it('fails on a list that breaks off within a frame, and works again afterwards', async () => {
+    let cut = 10;
+    const device = new FakeDevice((command, seq) => {
+      const response = frame(command, seq, fileListBody(NAME, 6000));
+      return [response.slice(0, response.length - cut)];
+    });
+    await expect(settle(listFiles(asUsb(device)))).rejects.toThrow('incomplete response');
+    cut = 0;
+    expect(await settle(listFiles(asUsb(device)))).toEqual([{ name: NAME, size: 6000 }]);
+  });
+
+  it('finishes the frame it is in when a long list reaches the size cap', async () => {
+    const names = Array.from({ length: 1000 }, (_, i) => `2026Dec03-150138-Rec${i + 100}.hda`);
+    const body = new Uint8Array(names.flatMap((n) => Array.from(fileListBody(n, 6000))));
+    const device = new FakeDevice((command, seq) => {
+      const frames: number[] = [];
+      for (let i = 0; i < body.length; i += 4000) {
+        frames.push(...frame(command, seq, body.slice(i, i + 4000)));
+      }
+      return [new Uint8Array(frames)];
+    });
+    expect(await settle(listFiles(asUsb(device)))).toHaveLength(1000);
   });
 });

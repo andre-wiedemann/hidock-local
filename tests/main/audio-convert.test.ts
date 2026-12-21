@@ -50,7 +50,30 @@ describe('oggToMp3', () => {
     await expect(oggToMp3(missing)).rejects.toThrow('got 2.0 s of audio, expected 3.0 s');
   });
 
-  it('rejects data ffmpeg cannot decode', async () => {
+  it('rejects a recording cut off anywhere before its end', async () => {
+    const intact = recording();
+    const pages = pageOffsets(intact);
+    const last = pages[pages.length - 1];
+    const trailer = intact.subarray(intact.indexOf('HiDockVM'));
+
+    for (const [name, cut] of Object.entries({
+      'last page missing': intact.subarray(0, last),
+      'last page missing, trailer present': Buffer.concat([intact.subarray(0, last), trailer]),
+      'last two pages missing': intact.subarray(0, pages[pages.length - 2]),
+      'inside the last page header': intact.subarray(0, last + 8),
+      'inside the last page body': intact.subarray(0, last + 40)
+    })) {
+      await expect(oggToMp3(cut), name).rejects.toThrow('its end is missing');
+    }
+  });
+
+  it('ignores the page marker outside page headers', async () => {
+    const mp3 = await oggToMp3(Buffer.concat([recording(), Buffer.from('OggS')]));
+    expect(mp3.length / 8000).toBeCloseTo(3, 0);
+  });
+
+  it('rejects data that is not Ogg', async () => {
     await expect(oggToMp3(Buffer.from('not an ogg stream'))).rejects.toThrow('MP3 conversion failed');
+    await expect(oggToMp3(Buffer.alloc(0))).rejects.toThrow('MP3 conversion failed');
   });
 });

@@ -3,7 +3,7 @@ import {
   HIDOCK_P1_OUT_ENDPOINT,
   PROTOCOL_MAGIC
 } from '../../../shared/types.js';
-import { isResponseTo } from './frames.js';
+import { FrameCollector, isResponseTo } from './frames.js';
 import { readIn } from './in-reader.js';
 
 // ─── 16-bit command codes (per HiNotes vendor JS) ───────────────────────
@@ -107,8 +107,8 @@ interface SendCommandOpts {
   readSize?: number;
   /** Single-read response timeout in ms. Default 3000. */
   timeoutMs?: number;
-  /** If true, accumulate chunks until short read or `readSize` reached. */
-  multiChunk?: boolean;
+  /** If true, join frames until the device goes quiet or `readSize` is reached. */
+  multiFrame?: boolean;
 }
 
 /**
@@ -129,8 +129,8 @@ export async function sendCmd(
   const packet = buildCommand(command, body, sequence);
   await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, packet as BufferSource);
 
-  if (opts.multiChunk) {
-    return readMultipleChunks(device, command, sequence, readSize);
+  if (opts.multiFrame) {
+    return readMultipleFrames(device, command, sequence, readSize);
   }
 
   const deadline = Date.now() + timeoutMs;
@@ -152,13 +152,20 @@ export async function sendCmd(
   }
 }
 
-async function readMultipleChunks(
+/**
+ * Read a response that spans several frames, and return it as a single one:
+ * the first 12 bytes stand in for the header, the rest is the joined bodies.
+ * Throws if the response breaks off within a frame.
+ */
+async function readMultipleFrames(
   device: ClaimedDevice,
   command: number,
   sequence: number,
   readSize: number
 ): Promise<Uint8Array | null> {
-  const chunks: Uint8Array[] = [];
+  // Drops late responses to earlier requests, wherever they arrive.
+  const frames = new FrameCollector(command, sequence);
+  const bodies: Uint8Array[] = [];
   let totalBytes = 0;
   // Always a whole number of USB packets: the read left over at the end of
   // the response is reused by the next command, and an odd size would overflow.
@@ -167,7 +174,7 @@ async function readMultipleChunks(
   const MAX_ATTEMPTS = 32;
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    if (totalBytes >= readSize) break;
+    if (totalBytes >= readSize && !frames.hasUnfinishedFrame) break;
     try {
       // First read gets a longer window because the device may take a
       // beat to assemble the response. Subsequent reads use 3s — the
@@ -180,11 +187,11 @@ async function readMultipleChunks(
         attempt === 0 ? 5000 : 3000
       );
       if (!chunk || chunk.length === 0) break;
-      // Skip a late response to an earlier request that had timed out.
-      if (chunks.length === 0 && !isResponseTo(chunk, command, sequence)) continue;
 
-      chunks.push(chunk);
-      totalBytes += chunk.length;
+      for (const body of frames.push(chunk)) {
+        bodies.push(body);
+        totalBytes += body.length;
+      }
 
       // Don't break on short reads — the device sometimes fragments the
       // response into <512-byte trailing pieces while there's still data
@@ -196,12 +203,15 @@ async function readMultipleChunks(
     }
   }
 
-  if (chunks.length === 0) return null;
-  const out = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
+  if (frames.hasUnfinishedFrame) {
+    throw new Error('The device sent an incomplete response');
+  }
+  if (bodies.length === 0) return null;
+  const out = new Uint8Array(12 + totalBytes);
+  let offset = 12;
+  for (const body of bodies) {
+    out.set(body, offset);
+    offset += body.length;
   }
   return out;
 }

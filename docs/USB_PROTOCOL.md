@@ -33,41 +33,19 @@ await dev.claimInterface(0);
 
 ## 2. Command frame format
 
-Every host→device command starts with the same 12-byte frame:
+Every host→device command starts with the same 12-byte header:
 
 ```
 offset  size   description
 ------  ----   -----------------------------------------------------------
 0..1    2      Magic bytes:  0x12 0x34
-2       1      cmd1 — group  (0x00 = system, 0x10 = storage)
-3       1      cmd2 — sub-command within the group
-4..7    4      param1 region (little-endian uint32 in byte 4)
-8..11   4      param2 region (little-endian uint32 in byte 8)
-12..    N      Optional payload (filename for downloads, etc.)
+2..3    2      Command code, big-endian uint16
+4..7    4      Sequence number, big-endian uint32
+8..11   4      Body length, big-endian uint32
+12..    N      Optional body (filename for downloads, etc.)
 ```
 
-### 2.1 The "param-in-byte-7" wrinkle
-
-For four specific commands, `param1` lives at **byte 7** instead of byte 4:
-
-- `0x00 0x01` — Device info
-- `0x00 0x04` — File list
-- `0x00 0x10` — Storage info
-- `0x10 0x04` — Storage init
-
-For these, the byte-4 layout is:
-
-```
-[4..6: 0x00 0x00 0x00]
-[7:    param1 & 0xFF]
-[8..11: 0x00 0x00 0x00 0x00]
-```
-
-If you put `param1` at byte 4 for these commands, the device returns no data. This was discovered by reading the original HiDock companion source.
-
-### 2.2 Endianness
-
-The protocol is **little-endian almost everywhere** with one critical exception: the size field in file-list records is **big-endian** (see §4.2). Don't assume LE without checking.
+The sequence number, written `<seq:4>` below, starts at 1 on every connection and goes up by one per command; see [`PROTOCOL_RE_NOTES.md`](PROTOCOL_RE_NOTES.md). The device echoes it in the response (§4.1). Older versions of this document called it `param1`, and the fixed values they listed, such as `0x0E` for the file list, were just sequence numbers.
 
 ---
 
@@ -78,23 +56,23 @@ The protocol is **little-endian almost everywhere** with one critical exception:
 Returns the standard 12-byte response header followed by version and serial bytes. Useful as a liveness check.
 
 ```
-TX: 12 34 00 01 00 00 00 00 00 00 00 00
-RX: 12 34 00 01 00 00 00 NN <payload>
+TX: 12 34 00 01 <seq:4> 00 00 00 00
+RX: 12 34 00 01 <seq:4> <body length:4> <body>
 ```
 
 The payload format isn't documented here because we don't currently need it — the file-list and download commands are sufficient for the rescue use case.
 
-### 3.2 File list — `0x00 0x04`, `param1 = 0x0E`
+### 3.2 File list — `0x00 0x04`
 
-Lists recordings on the device. Param `0x0E` goes in byte 7, not byte 4.
+Lists recordings on the device.
 
 ```
-TX: 12 34 00 04 00 00 00 0E 00 00 00 00
+TX: 12 34 00 04 <seq:4> 00 00 00 00
 ```
 
-The response can span multiple chunks (typically up to 32 KB total for ~250 entries). Read until you get a short read (`< 512` bytes) or hit your buffer cap.
+The response can span multiple frames (typically up to 32 KB total for ~250 entries), each with its own 12-byte header. Match the sequence number of every frame, not only the first. Read until the device stops sending: a short read isn't the end.
 
-After the 12-byte response header, the body is a stream of variable-length records. See §4 for the record layout.
+The joined bodies are a stream of variable-length records. See §4 for the record layout.
 
 ### 3.3 Download file — `0x00 0x05`
 
@@ -116,8 +94,6 @@ The device may or may not reply. Wait up to 1s; the reply itself isn't needed.
 TX:  12 34 00 05 <seq:4> <filename length:4> <filename bytes>
 ```
 
-Both 4-byte fields are big-endian. `seq` is the per-session counter described in [`PROTOCOL_RE_NOTES.md`](PROTOCOL_RE_NOTES.md).
-
 **Step 4: read the response frames.** The file arrives as a run of frames:
 
 ```
@@ -132,25 +108,25 @@ Both 4-byte fields are big-endian. `seq` is the per-session counter described in
 
 **Never abandon a `transferIn`.** WebUSB can't cancel one. A read that your code has given up on stays queued and swallows the next data the device sends. HiDock Local 0.2.1 and earlier left a 16384-byte read behind after listing files and a 512-byte read after the prep request, so every download lost its first 16896 raw bytes (16860 bytes of audio). Keep a timed-out read and await it again; see `in-reader.ts`.
 
-### 3.4 Storage info — `0x00 0x10`, `param1 = 3`
+### 3.4 Storage info — `0x00 0x10`
 
 Reports used and total storage capacity. **Send `STORAGE_INIT` first** (see §3.5), then this command.
 
 ```
-TX prep:  12 34 10 04 00 00 00 03 00 00 00 00   (STORAGE_INIT)
-TX:       12 34 00 10 00 00 00 03 00 00 00 00   (STORAGE_INFO)
+TX prep:  12 34 10 04 <seq:4> 00 00 00 00   (STORAGE_INIT)
+TX:       12 34 00 10 <seq:4> 00 00 00 00   (STORAGE_INFO)
 ```
 
 Response: 12-byte header + 28-byte payload (see §4.3 for layout).
 
 If the device returns no data (sometimes happens after rapid command sequences), retry up to 3 times with `STORAGE_INIT` re-sent each round and a 250 ms wait between attempts.
 
-### 3.5 Storage init — `0x10 0x04`, `param1 = 3`
+### 3.5 Storage init — `0x10 0x04`
 
-Required priming command before storage info. Same as above — param goes in byte 7.
+Required priming command before storage info.
 
 ```
-TX:  12 34 10 04 00 00 00 03 00 00 00 00
+TX:  12 34 10 04 <seq:4> 00 00 00 00
 ```
 
 The response (if any) can be ignored; the side effect of this command is what matters.

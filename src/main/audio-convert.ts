@@ -3,17 +3,42 @@ import { ffmpegStatic } from './ffmpeg.js';
 
 const MP3_BYTES_PER_SEC = 64_000 / 8;
 
-/** Length of an Ogg Opus stream: its last page holds the end position in 48 kHz samples. */
+const OGG_PAGE_HEADER_LEN = 27;
+const OGG_END_OF_STREAM = 0x04;
+
+/**
+ * Length of an Ogg Opus recording: its last page holds the end position in
+ * 48 kHz samples. Throws unless whole pages run from the first byte up to one
+ * marked as the end of the stream. What follows that page is the device's
+ * trailer.
+ */
 function opusDurationSec(ogg: Uint8Array): number {
   const buf = Buffer.from(ogg.buffer, ogg.byteOffset, ogg.byteLength);
-  return Number(buf.readBigInt64LE(buf.lastIndexOf('OggS') + 6)) / 48_000;
+  let lastPage = -1;
+  let pos = 0;
+  // Step from page to page: 'OggS' can also occur inside audio or the trailer.
+  while (
+    pos + OGG_PAGE_HEADER_LEN <= buf.length &&
+    buf.toString('latin1', pos, pos + 4) === 'OggS'
+  ) {
+    lastPage = pos;
+    const bodyStart = pos + OGG_PAGE_HEADER_LEN + buf[pos + 26];
+    pos = buf
+      .subarray(pos + OGG_PAGE_HEADER_LEN, bodyStart)
+      .reduce((end, segmentLen) => end + segmentLen, bodyStart);
+  }
+  if (lastPage < 0 || pos > buf.length || !(buf[lastPage + 5] & OGG_END_OF_STREAM)) {
+    throw new Error('MP3 conversion failed: the recording is damaged or its end is missing');
+  }
+  return Number(buf.readBigInt64LE(lastPage + 6)) / 48_000;
 }
 
 /**
  * Convert an Ogg Opus recording to 64 kb/s CBR MP3 with the bundled ffmpeg.
- * Rejects if any part of the recording can't be decoded.
+ * Rejects if any part of the recording is missing or can't be decoded.
  */
-export function oggToMp3(ogg: Uint8Array): Promise<Uint8Array> {
+export async function oggToMp3(ogg: Uint8Array): Promise<Uint8Array> {
+  const expected = opusDurationSec(ogg);
   return new Promise((resolve, reject) => {
     if (!ffmpegStatic) {
       reject(new Error('ffmpeg-static did not provide a binary path'));
@@ -42,7 +67,6 @@ export function oggToMp3(ogg: Uint8Array): Promise<Uint8Array> {
       // It logs most damage, but not a missing page, so check the length too.
       if (code !== 0 || stderr) return fail(stderr.trim() || `ffmpeg exited with code ${code}`);
       const mp3 = Buffer.concat(out);
-      const expected = opusDurationSec(ogg);
       const actual = mp3.length / MP3_BYTES_PER_SEC;
       if (actual < expected - 0.1) {
         return fail(`got ${actual.toFixed(1)} s of audio, expected ${expected.toFixed(1)} s`);
