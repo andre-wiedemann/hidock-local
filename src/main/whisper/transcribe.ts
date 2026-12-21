@@ -12,28 +12,15 @@
 //   - transcribing = whisper-cli `progress = N%` lines on stderr
 //
 // Cancellation:
-//   - cancelTranscribe(requestId) kills the active child process. The
-//     transcribe() promise rejects with a WhisperError(code=CANCELLED).
+//   - cancelTranscribe(requestId) stops the model check or kills the active
+//     child process, and no later step starts. The transcribe() promise
+//     rejects with a WhisperError(code=CANCELLED).
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { app } from 'electron';
-import ffmpegStaticRaw from 'ffmpeg-static';
-
-/**
- * Resolve ffmpeg-static's binary path, accounting for Electron's asar
- * packaging. The package exports the path computed at import time:
- *   - dev:        node_modules/ffmpeg-static/ffmpeg
- *   - packaged:   .../app.asar/node_modules/ffmpeg-static/ffmpeg
- * The packaged form points inside the asar, where binaries can't run.
- * We unpack ffmpeg-static via electron-builder.yml#asarUnpack and
- * rewrite the path here to match.
- */
-const ffmpegStatic: string | null = ffmpegStaticRaw
-  ? ffmpegStaticRaw.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1')
-  : null;
 import {
   TranscribeFormat,
   TranscribeProgress,
@@ -41,7 +28,10 @@ import {
   TranscribeResult,
   WhisperError
 } from '../../shared/whisper.js';
+import { ffmpegStatic } from '../ffmpeg.js';
 import { findWhisperBinary } from './binary.js';
+import { findEntry } from './catalog.js';
+import { sha256File } from './fetch-verified.js';
 import { isModelDownloaded, modelPath } from './models.js';
 
 type ProgressEmitter = (progress: TranscribeProgress) => void;
@@ -49,7 +39,7 @@ type ProgressEmitter = (progress: TranscribeProgress) => void;
 interface ActiveRequest {
   ffmpeg?: ChildProcess;
   whisper?: ChildProcess;
-  cancelled: boolean;
+  controller: AbortController;
 }
 
 const active = new Map<string, ActiveRequest>();
@@ -75,7 +65,7 @@ function tempWavPath(requestId: string): string {
 export function cancelTranscribe(requestId: string): void {
   const ctx = active.get(requestId);
   if (!ctx) return;
-  ctx.cancelled = true;
+  ctx.controller.abort();
   ctx.ffmpeg?.kill('SIGTERM');
   ctx.whisper?.kill('SIGTERM');
 }
@@ -125,7 +115,7 @@ function runFfmpeg(
 
     proc.on('error', (e) => rejectFn(err('FFMPEG_FAILED', e.message)));
     proc.on('close', (code) => {
-      if (ctx.cancelled) {
+      if (ctx.controller.signal.aborted) {
         rejectFn(err('CANCELLED', 'Transcription cancelled'));
         return;
       }
@@ -195,7 +185,7 @@ function runWhisper(
 
     proc.on('error', (e) => rejectFn(err('WHISPER_FAILED', e.message)));
     proc.on('close', (code) => {
-      if (ctx.cancelled) {
+      if (ctx.controller.signal.aborted) {
         rejectFn(err('CANCELLED', 'Transcription cancelled'));
         return;
       }
@@ -254,22 +244,36 @@ export async function transcribe(
   if (!existsSync(req.audioPath)) {
     throw err('AUDIO_MISSING', `Audio file not found: ${req.audioPath}`);
   }
-  if (!isModelDownloaded(req.modelName)) {
+  const model = findEntry(req.modelName);
+  if (!model || !isModelDownloaded(req.modelName)) {
     throw err(
       'MODEL_MISSING',
       `Model not downloaded: ${req.modelName}. Pick + download one in Settings → Models.`
     );
   }
 
-  const ctx: ActiveRequest = { cancelled: false };
+  const ctx: ActiveRequest = { controller: new AbortController() };
+  const { signal } = ctx.controller;
   active.set(req.requestId, ctx);
   const wavPath = tempWavPath(req.requestId);
 
   try {
     emit({ requestId: req.requestId, phase: 'preparing', percent: 0 });
 
+    // Versions up to 0.2.1 could save corrupted models, which crash
+    // whisper-cli. Hashing takes seconds even for the largest one. This is a
+    // real Error because IPC turns plain objects into "[object Object]".
+    if ((await sha256File(modelPath(model.name), signal)) !== model.sha256) {
+      throw new Error(
+        `The ${model.displayName} model file is damaged. Delete it in the Transcription panel and download it again.`
+      );
+    }
+
+    signal.throwIfAborted();
+
     // 2. Probe duration (best-effort — used to compute decode % only).
     const durationSec = await probeDurationSec(req.audioPath);
+    signal.throwIfAborted();
 
     // 3. Convert to WAV.
     await runFfmpeg(req.audioPath, wavPath, ctx, emit, req.requestId, durationSec);
@@ -306,6 +310,8 @@ export async function transcribe(
       durationSec: (Date.now() - startedAt) / 1000,
       detectedLanguage
     };
+  } catch (e) {
+    throw signal.aborted ? err('CANCELLED', 'Transcription cancelled') : e;
   } finally {
     active.delete(req.requestId);
     // Clean up the temp WAV directory.

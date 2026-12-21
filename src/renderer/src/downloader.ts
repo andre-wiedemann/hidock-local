@@ -10,6 +10,7 @@
 import JSZip from 'jszip';
 import { state, RecordingFile } from './state.js';
 import { downloadFile } from './usb/commands.js';
+import { isOgg } from './util/audio-format.js';
 import { applyExtensionPreference } from './util/filename.js';
 import { SpeedTracker } from './util/speed-tracker.js';
 import { log } from './ui/log.js';
@@ -58,6 +59,7 @@ async function pullBytes(file: RecordingFile): Promise<Uint8Array> {
   let lastDisplayAt = 0;
 
   return downloadFile(state.device, file.name, {
+    expectedSize: file.expectedSize,
     shouldAbort: () => state.stopRequested,
     onProgress: ({ bytesReceived, chunkBytes }) => {
       tracker.record(chunkBytes);
@@ -75,6 +77,16 @@ async function pullBytes(file: RecordingFile): Promise<Uint8Array> {
       }
     }
   });
+}
+
+/**
+ * Bytes to save under `saveName`. Current firmware records Ogg Opus, so a
+ * file the user asked to have as .mp3 has to be converted; .hda keeps the
+ * device's original bytes.
+ */
+async function toSaveFormat(data: Uint8Array, saveName: string): Promise<Uint8Array> {
+  if (!saveName.toLowerCase().endsWith('.mp3') || !isOgg(data)) return data;
+  return window.hidock.audio.oggToMp3(data.buffer as ArrayBuffer);
 }
 
 /** Download one file directly (skips ZIP path even if more selected). */
@@ -109,8 +121,8 @@ export async function downloadSingle(file: RecordingFile): Promise<void> {
 
   try {
     log(`Downloading ${file.name}…`, 'info');
-    const data = await pullBytes(file);
     const saveName = getSaveName(file);
+    const data = await toSaveFormat(await pullBytes(file), saveName);
     const mime = saveName.toLowerCase().endsWith('.mp3') ? 'audio/mpeg' : 'application/octet-stream';
     const blob = new Blob([data as BlobPart], { type: mime });
     await presentSaveableBlob(blob, saveName, getAutoSavePref(), 'Recording');
@@ -156,8 +168,8 @@ export async function downloadStreamToFolder(filesToDownload: RecordingFile[]): 
 
     try {
       log(`Downloading ${file.name}…`, 'info');
-      const data = await pullBytes(file);
       const saveName = getSaveName(file);
+      const data = await toSaveFormat(await pullBytes(file), saveName);
       const mime = saveName.toLowerCase().endsWith('.mp3') ? 'audio/mpeg' : 'application/octet-stream';
       const blob = new Blob([data as BlobPart], { type: mime });
       await presentSaveableBlob(blob, saveName, true, 'Recording');
@@ -261,7 +273,8 @@ export async function downloadAllOrZip(filesToDownload: RecordingFile[]): Promis
 
     try {
       log(`Downloading ${file.name}…`, 'info');
-      const data = await pullBytes(file);
+      const saveName = getSaveName(file);
+      const data = await toSaveFormat(await pullBytes(file), saveName);
 
       if (
         (currentZipBytes + data.length > maxZipBytes ||
@@ -271,7 +284,7 @@ export async function downloadAllOrZip(filesToDownload: RecordingFile[]): Promis
         await flushZip();
       }
 
-      currentZip.file(file.name, data);
+      currentZip.file(saveName, data);
       currentZipBytes += data.length;
       filesInCurrentZip++;
       success++;

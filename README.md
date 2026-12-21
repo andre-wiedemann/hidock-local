@@ -12,14 +12,14 @@ Pulls recordings off the device over USB without going through the manufacturer'
 
 The official HiDock companion software requires a vendor account, sends recordings through the cloud for transcription, and treats the device as if it can't function without their service.
 
-It can. The recordings are plain MP3 once you strip the chunk framing (see [`docs/USB_PROTOCOL.md`](docs/USB_PROTOCOL.md)). This app does only that.
+It can. The recordings are plain MP3 or Ogg Opus, depending on the firmware, once you strip the chunk framing (see [`docs/USB_PROTOCOL.md`](docs/USB_PROTOCOL.md)). This app does that, and converts Opus to MP3 locally.
 
 ## What it does
 
 - **Connects** to a HiDock P1 over WebUSB (no drivers, no kernel extensions)
 - **Lists** recordings on the device, grouped by day, sorted latest-first
 - **Downloads** selected recordings straight to a folder you pick — no ZIPs, no in-memory accumulation, no cloud roundtrip
-- **Names** them `.mp3` so MacWhisper / VLC / Audacity recognize them out of the box
+- **Saves** them as `.mp3` so MacWhisper / VLC / Audacity recognize them out of the box (Opus recordings are converted with the bundled ffmpeg)
 - **Remembers** which files you've already pulled so you can re-run after adding new recordings without re-downloading old ones
 - **Previews** any recording by streaming it to a built-in audio player without committing to disk
 - **Auto-reconnects** when you plug the device back in

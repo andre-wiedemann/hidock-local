@@ -1,26 +1,28 @@
-import { HIDOCK_P1_IN_ENDPOINT, HIDOCK_P1_OUT_ENDPOINT, PROTOCOL_MAGIC } from '../../../shared/types.js';
+import { HIDOCK_P1_IN_ENDPOINT, HIDOCK_P1_OUT_ENDPOINT } from '../../../shared/types.js';
 import {
   CMD_GET_BATTERY_STATUS,
   CMD_GET_RECORDING_QUALITY,
   CMD_GET_SETTINGS,
-  CMD_GROUP_SYSTEM,
   CMD_QUERY_DEVICE_INFO,
   CMD_QUERY_DEVICE_TIME,
   CMD_QUERY_FILE_LIST,
   CMD_READ_CARD_INFO,
   CMD_SET_DEVICE_TIME,
+  CMD_TRANSFER_FILE,
   ClaimedDevice,
-  SUBCMD_DOWNLOAD_FILE,
+  buildCommand,
+  nextSequence,
   resetSequence,
   sendCmd
 } from './protocol.js';
+import { exclusive } from './exclusive.js';
+import { FrameCollector } from './frames.js';
+import { readIn } from './in-reader.js';
 import {
   BatteryStatus,
   ParsedFileEntry,
   StorageCapacity,
   parseFileListResponse,
-  stripAllProtocolHeaders,
-  stripFileListChunkHeaders,
   tryInterpretBattery,
   tryInterpretStorage
 } from './parsers.js';
@@ -59,15 +61,17 @@ function bcdEncodeNow(d: Date = new Date()): Uint8Array {
  * from sqidx=1 just like the vendor app.
  */
 export async function runInitSequence(device: ClaimedDevice): Promise<void> {
-  resetSequence();
-  const opts = { readSize: 4096, timeoutMs: 2000 };
-  await sendCmd(device, CMD_QUERY_DEVICE_INFO, null, opts);
-  await sendCmd(device, CMD_QUERY_DEVICE_TIME, null, opts);
-  await sendCmd(device, CMD_SET_DEVICE_TIME, bcdEncodeNow(), opts);
-  await sendCmd(device, CMD_GET_SETTINGS, null, opts);
-  await sendCmd(device, CMD_GET_RECORDING_QUALITY, null, opts);
-  await sendCmd(device, CMD_READ_CARD_INFO, null, opts);
-  await sendCmd(device, CMD_GET_BATTERY_STATUS, null, opts);
+  await exclusive(device, async () => {
+    resetSequence();
+    const opts = { readSize: 4096, timeoutMs: 2000 };
+    await sendCmd(device, CMD_QUERY_DEVICE_INFO, null, opts);
+    await sendCmd(device, CMD_QUERY_DEVICE_TIME, null, opts);
+    await sendCmd(device, CMD_SET_DEVICE_TIME, bcdEncodeNow(), opts);
+    await sendCmd(device, CMD_GET_SETTINGS, null, opts);
+    await sendCmd(device, CMD_GET_RECORDING_QUALITY, null, opts);
+    await sendCmd(device, CMD_READ_CARD_INFO, null, opts);
+    await sendCmd(device, CMD_GET_BATTERY_STATUS, null, opts);
+  });
 }
 
 /** List recordings on the device, sorted latest-first. */
@@ -76,25 +80,10 @@ export async function listFiles(device: ClaimedDevice): Promise<ParsedFileEntry[
   // counter the init sequence already advanced. Hard-coding seq=14
   // (the legacy compat behavior) collides with init's seq=1-7 and
   // appears to put the device into the truncated-response state.
-  const response = await sendCmd(
-    device,
-    CMD_QUERY_FILE_LIST,
-    null,
-    { multiChunk: true, readSize: 32768 }
+  const response = await exclusive(device, () =>
+    sendCmd(device, CMD_QUERY_FILE_LIST, null, { multiFrame: true })
   );
-  if (!response || response.length <= 12) return [];
-
-  // Device fragments the file list across multiple ~4KB chunks, each
-  // prefixed with a 12-byte `12 34 00 04 ...` header. The first one is
-  // the outer response (we slice it off below); the rest get spliced
-  // into the data — including mid-filename for unlucky records that
-  // straddle a chunk boundary. Strip all of them before parsing.
-  const cleanPayload = stripFileListChunkHeaders(response.slice(12));
-  // Re-prepend a 12-byte stub so parseFileListResponse's `.slice(12)`
-  // works the same way as before.
-  const cleaned = new Uint8Array(12 + cleanPayload.length);
-  cleaned.set(cleanPayload, 12);
-  return parseFileListResponse(cleaned);
+  return parseFileListResponse(response);
 }
 
 /**
@@ -105,7 +94,7 @@ export async function listFiles(device: ClaimedDevice): Promise<ParsedFileEntry[
 export async function getStorageInfo(
   device: ClaimedDevice
 ): Promise<StorageCapacity | null> {
-  const response = await sendCmd(device, CMD_READ_CARD_INFO);
+  const response = await exclusive(device, () => sendCmd(device, CMD_READ_CARD_INFO));
   if (!response || response.length < 16) return null;
   return tryInterpretStorage(response.slice(12));
 }
@@ -114,7 +103,7 @@ export async function getStorageInfo(
 export async function getBatteryStatus(
   device: ClaimedDevice
 ): Promise<BatteryStatus | null> {
-  const response = await sendCmd(device, CMD_GET_BATTERY_STATUS);
+  const response = await exclusive(device, () => sendCmd(device, CMD_GET_BATTERY_STATUS));
   if (!response || response.length < 18) return null;
   return tryInterpretBattery(response.slice(12));
 }
@@ -132,128 +121,94 @@ export interface DownloadOptions {
   onProgress?: (p: DownloadProgress) => void;
   /** External abort signal — flip to true to short-circuit the loop. */
   shouldAbort?: () => boolean;
+  /**
+   * Size from the file list. When known, the download ends as soon as that
+   * many bytes have arrived, and fails if fewer do.
+   */
+  expectedSize?: number;
 }
 
 /**
- * Download a single recording's bytes. The returned `Uint8Array` is plain MP3
- * (MPEG-1 Layer III, 48 kHz mono, 96 kbps) — see DEVICE_NOTES.md.
+ * Download a single recording's bytes, exactly as stored on the device: Ogg
+ * Opus or MP3 depending on firmware — see DEVICE_NOTES.md.
  *
- * The wire protocol is:
- *   1. Send prep handshake (`12 34 00 0b 00 00 00 58 00 00 00 00`)
- *   2. Read prep response (timeout-tolerant)
- *   3. Wait ~100 ms
- *   4. Send the download command + filename
- *   5. Read 8192-byte chunks, **stripping the 12-byte header from each one**,
- *      until we see 3 consecutive empty chunks or hit MAX_CHUNKS.
+ * Throws rather than returning a partial file if the download is stopped,
+ * ends before `expectedSize` bytes arrived, or breaks off within a frame.
  */
-export async function downloadFile(
+export function downloadFile(
   device: ClaimedDevice,
   filename: string,
   options: DownloadOptions = {}
 ): Promise<Uint8Array> {
-  // 1. Prep handshake — the device expects this exact byte sequence first.
-  const prepQuery = new Uint8Array([
-    0x12, 0x34, 0x00, 0x0b,
-    0x00, 0x00, 0x00, 0x58,
-    0x00, 0x00, 0x00, 0x00
-  ]);
-  await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, prepQuery as BufferSource);
+  return exclusive(device, () => transferFile(device, filename, options));
+}
 
-  // 2. Read prep response (1s timeout — discard whatever comes back).
-  try {
-    await Promise.race<USBInTransferResult>([
-      device.transferIn(HIDOCK_P1_IN_ENDPOINT, 512),
-      rejectAfter<USBInTransferResult>(1000)
-    ]);
-  } catch {
-    // Ignore: the device sometimes doesn't reply here.
-  }
-
-  // 3. Settle.
+async function transferFile(
+  device: ClaimedDevice,
+  filename: string,
+  options: DownloadOptions
+): Promise<Uint8Array> {
+  // The device expects a GET_SETTINGS request before each transfer. It
+  // doesn't always answer, so the response is ignored.
+  await sendCmd(device, CMD_GET_SETTINGS, null, { timeoutMs: 1000 });
   await sleep(100);
 
-  // 4. Build + send the download command. Filename length goes in byte 11.
-  const filenameBytes = new TextEncoder().encode(filename);
-  const packet = new Uint8Array(12 + filenameBytes.length);
-  packet[0] = PROTOCOL_MAGIC[0];
-  packet[1] = PROTOCOL_MAGIC[1];
-  packet[2] = CMD_GROUP_SYSTEM;
-  packet[3] = SUBCMD_DOWNLOAD_FILE;
-  packet[7] = 0x59;
-  packet[11] = filenameBytes.length & 0xff;
-  packet.set(filenameBytes, 12);
-  await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, packet as BufferSource);
+  const sequence = nextSequence();
+  const request = buildCommand(
+    CMD_TRANSFER_FILE,
+    new TextEncoder().encode(filename),
+    sequence
+  );
+  await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, request as BufferSource);
 
-  // 5. Read chunks. We accumulate raw device bytes here without trying to
-  //    strip the per-frame protocol header — that gets done in one pass
-  //    over the assembled buffer below. Per-chunk stripping was fragile:
-  //    a single short transferIn read pushed every subsequent chunk's
-  //    header off byte 0 of its view and the magic-byte check missed.
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  let chunkNumber = 0;
+  const expected = options.expectedSize ?? 0;
+  const frames = new FrameCollector(CMD_TRANSFER_FILE, sequence);
+  const bodies: Uint8Array[] = [];
+  let received = 0;
   let consecutiveEmpty = 0;
-  const MAX_CHUNKS = 500_000;
   const MAX_EMPTY = 3;
 
-  while (chunkNumber < MAX_CHUNKS && consecutiveEmpty < MAX_EMPTY) {
-    if (options.shouldAbort?.()) break;
+  while (consecutiveEmpty < MAX_EMPTY && (expected === 0 || received < expected)) {
+    if (options.shouldAbort?.()) throw new Error('Download stopped');
 
-    const timeout = chunkNumber === 0 ? 10_000 : 2_000;
-    let chunk: Uint8Array | null = null;
-    try {
-      const result = await Promise.race<USBInTransferResult>([
-        device.transferIn(HIDOCK_P1_IN_ENDPOINT, 8192),
-        rejectAfter<USBInTransferResult>(timeout)
-      ]);
-      if (result.data && result.data.byteLength > 0) {
-        chunk = new Uint8Array(
-          result.data.buffer,
-          result.data.byteOffset,
-          result.data.byteLength
-        ).slice();
-      }
-    } catch (err) {
-      if ((err as Error).message === 'timeout') {
-        if (chunkNumber === 0) break;
-        consecutiveEmpty++;
-        await sleep(100);
-        continue;
-      }
-      break;
-    }
-
-    if (!chunk) {
+    const timeout = received === 0 ? 10_000 : 2_000;
+    const chunk = await readIn(device, HIDOCK_P1_IN_ENDPOINT, 8192, timeout);
+    if (!chunk || chunk.length === 0) {
+      if (!chunk && received === 0) break;
       consecutiveEmpty++;
       await sleep(100);
       continue;
     }
-
-    chunks.push(chunk);
-    totalBytes += chunk.length;
-    chunkNumber++;
     consecutiveEmpty = 0;
-    options.onProgress?.({ bytesReceived: totalBytes, chunkBytes: chunk.length });
+
+    let chunkBytes = 0;
+    for (const body of frames.push(chunk)) {
+      bodies.push(body);
+      chunkBytes += body.length;
+    }
+    received += chunkBytes;
+    if (chunkBytes > 0) options.onProgress?.({ bytesReceived: received, chunkBytes });
   }
 
-  if (totalBytes === 0) throw new Error('No data received');
+  // Stopped during the last read. A file that is already complete is kept.
+  if (received !== expected && options.shouldAbort?.()) throw new Error('Download stopped');
+  if (received === 0) throw new Error('No data received');
+  if (expected > 0 && received !== expected) {
+    throw new Error(`Size mismatch: got ${received} bytes, expected ${expected}`);
+  }
+  if (expected === 0 && frames.hasUnfinishedFrame) {
+    throw new Error(`Download incomplete: it broke off after ${received} bytes`);
+  }
 
-  // Assemble + strip every protocol header in one sweep.
-  const raw = new Uint8Array(totalBytes);
+  const out = new Uint8Array(received);
   let offset = 0;
-  for (const c of chunks) {
-    raw.set(c, offset);
-    offset += c.length;
+  for (const body of bodies) {
+    out.set(body, offset);
+    offset += body.length;
   }
-  return stripAllProtocolHeaders(raw);
+  return out;
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function rejectAfter<T>(ms: number): Promise<T> {
-  return new Promise<T>((_, reject) =>
-    setTimeout(() => reject(new Error('timeout')), ms)
-  );
 }

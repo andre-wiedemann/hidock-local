@@ -13,14 +13,14 @@ The "P1" in the name is the only model this app targets. Other HiDock variants l
 
 ## File format
 
-Despite the `.hda` extension, recordings are **plain MP3**:
+The `.hda` extension is what the official HiDock companion software writes. The content is a standard audio format that depends on the firmware that made the recording, so one device can hold both:
 
-- MPEG-1 Layer III
-- 48 kHz, mono, 96 kbps CBR
-- ID3 tags absent (the device doesn't write them)
-- Trailer: 16-byte ASCII `HiDockVM\0\0\0\0\0\0\0\0` at the end of every file
+- **Ogg Opus**, mono, about 16 kb/s: recordings from November 2026 on
+- **MP3** (MPEG-1 Layer III, 48 kHz, mono, 96 kbps CBR, no ID3 tags): recordings from April to October 2026
 
-The `.hda` extension exists because that's what the official HiDock companion software writes. The bytes are MP3. Renaming `.hda` → `.mp3` is enough for any audio tool to open the file. This app does that automatically when "Save as .mp3" is enabled (the default).
+Both end with a zero-padded ASCII `HiDockVM` trailer that decoders ignore.
+
+With "Save as .mp3" enabled (the default), this app saves MP3 recordings as they are and converts Opus ones to 64 kb/s MP3 with the bundled ffmpeg. With it disabled you get the original bytes as `.hda`; rename an Opus one to `.opus` to open it elsewhere.
 
 ### Why it looked encrypted
 
@@ -28,7 +28,7 @@ Older diagnostic notes (and the original HiDock companion code) called the forma
 
 The device frames the download response in 8192-byte chunks, each prefixed with a 12-byte protocol header (`12 34 00 05 00 00 00 59 00 00 1F F4`). Code that stripped this header from only the first chunk left 12 bytes of garbage every 8192 bytes throughout the file. Those embedded bytes destroyed MP3 framing and pushed the file's entropy to ~7.77 / 8 — looking enough like ciphertext to fool entropy-based format detectors.
 
-Fix: strip the 12-byte header from every chunk. See `src/renderer/src/usb/parsers.ts:stripChunkHeader`.
+Fix: split the stream into frames by their length field. See `src/renderer/src/usb/frames.ts`.
 
 ## Filename schemes
 
@@ -98,7 +98,7 @@ Files produced by this app are immediately usable in:
 - **MacWhisper** — drop a `.mp3` from the chosen folder onto the dock icon
 - **Audacity** — File → Import → Audio
 - **VLC** — open directly
-- **ffprobe** — verifies as `mp3, 48000 Hz, mono, 96 kb/s`
+- **ffprobe** — verifies as `mp3, 48000 Hz, mono`, at 96 kb/s (original MP3) or 64 kb/s (converted from Opus)
 
 If MacWhisper rejects the file, it's almost certainly a download-loop bug — verify with `ffprobe` that the duration is non-zero and the bitrate is sane. A file with 12-byte garbage every 8192 bytes will sometimes still play in VLC (which is forgiving) but show as ~0:00 duration in MacWhisper.
 
