@@ -9,14 +9,14 @@ All notable changes to this project are documented here. The format is based on 
   - Every download lost its first 16860 bytes to USB reads that had timed out but were still queued. Timed-out reads are now kept and reused.
   - The 12-byte header of the last chunk was left in the file. Chunks are now split by their length field.
   - Current firmware records Ogg Opus, not MP3. "Save as .mp3" now converts those recordings to MP3 with the bundled ffmpeg. Turn it off to keep the original bytes.
-- **Downloaded whisper models no longer get corrupted.** Some neighbouring blocks were written in swapped order. Models are now also checked against their published SHA-256 before use.
-- A download that is stopped or ends early now fails instead of saving a partial file.
+- **Downloaded whisper models no longer get corrupted.** Some neighbouring blocks were written in swapped order. Models are now checked against their published SHA-256 after downloading and before each transcription.
+- A download that is stopped or ends early now fails instead of saving a partial file, and so does an MP3 conversion that can't decode the whole recording.
 
 ### Changed
 - ZIP downloads follow the "Save as .mp3" setting like other downloads; they always contained `.hda` files before.
 
 ### Upgrading
-- Recordings and models downloaded with earlier versions may be damaged. Delete them and download them again.
+- Recordings and models downloaded with earlier versions may be damaged. Delete them and download them again. The app refuses to transcribe with a damaged model, but can't detect damaged recordings.
 
 ## [0.2.1] — 2026-05-09
 

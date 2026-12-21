@@ -161,7 +161,7 @@ The response (if any) can be ignored; the side effect of this command is what ma
 
 ### 4.1 Standard 12-byte response header
 
-Every response starts with a 12-byte header echoing the command identifiers and indicating payload length somewhere. The body of useful information starts at byte 12.
+Every response starts with a 12-byte header with the same layout as a command: magic, command code, sequence and body length. It echoes the command code and sequence of the request (verified for all the init commands, storage, battery, file list and downloads), so match both before accepting a response: a reply to a request that timed out can still arrive later. The body starts at byte 12.
 
 For our purposes, just slice the first 12 bytes off and parse the rest.
 
@@ -243,6 +243,7 @@ The canonical implementation of every command and parser in this document lives 
 
 - `protocol.ts` — `buildCommand`, `sendCmd`, command codes
 - `in-reader.ts` — `readIn`, timeout-safe endpoint reads
+- `exclusive.ts` — runs device operations one at a time
 - `frames.ts` — `FrameCollector`, splits the byte stream into frames
 - `transport.ts` — pairing, open, claim, close
 - `parsers.ts` — `parseFileListResponse`, `tryInterpretStorage`

@@ -48,6 +48,7 @@ src/renderer/src/
 │   ├── transport.ts        Open / claim / close / pairing
 │   ├── protocol.ts         buildCommand, sendCmd, command codes
 │   ├── in-reader.ts        Timeout-safe reads from the IN endpoint
+│   ├── exclusive.ts        Runs device operations one at a time
 │   ├── frames.ts           Splits the IN byte stream into frames (PURE)
 │   ├── parsers.ts          File-list, storage-info, battery (PURE)
 │   └── commands.ts         Higher-level: listFiles, downloadFile, getStorage
@@ -141,10 +142,11 @@ This is simpler than a framework for an app this size, and keeps the renderer bu
    - **No, multiple files** → in-memory JSZip path.
 4. For each file, `downloader.pullBytes(file)` calls `usb/commands.downloadFile(...)`.
 5. `usb/commands.ts` runs the prep handshake, sends the command, and reads chunks. Every chunk goes through `frames.FrameCollector`, and the total is checked against the size from the file list.
-6. The accumulated `Uint8Array` becomes a `Blob`, which `ui/saved-files-panel.presentSaveableBlob` either writes to disk (via the dirHandle) or surfaces as a download link.
-7. `markSaved(filename)` updates `state.savedFiles` and `localStorage`.
+6. If the file is being saved as `.mp3` and the recording is Ogg Opus, `downloader.toSaveFormat` converts it over IPC (`audio:ogg-to-mp3`), which runs the bundled ffmpeg in the main process. MP3 recordings and `.hda` saves skip this step.
+7. The resulting `Uint8Array` becomes a `Blob`, which `ui/saved-files-panel.presentSaveableBlob` either writes to disk (over IPC, `fs:write-file`) or surfaces as a download link.
+8. `markSaved(filename)` updates `state.savedFiles` and `localStorage`.
 
-There are no IPC calls along this path. The renderer talks to the device directly.
+The renderer talks to the device directly. The only IPC calls along this path are the conversion in step 6 and the file write in step 7.
 
 ## Build pipeline
 

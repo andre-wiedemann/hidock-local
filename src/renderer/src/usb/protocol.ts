@@ -125,11 +125,12 @@ export async function sendCmd(
   const readSize = opts.readSize ?? 512;
   const timeoutMs = opts.timeoutMs ?? 3000;
 
-  const packet = buildCommand(command, body);
+  const sequence = nextSequence();
+  const packet = buildCommand(command, body, sequence);
   await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, packet as BufferSource);
 
   if (opts.multiChunk) {
-    return readMultipleChunks(device, command, readSize);
+    return readMultipleChunks(device, command, sequence, readSize);
   }
 
   const deadline = Date.now() + timeoutMs;
@@ -142,8 +143,8 @@ export async function sendCmd(
         Math.max(0, deadline - Date.now())
       );
       if (!response) return null;
-      // Skip a late response to an earlier command that had timed out.
-      if (isResponseTo(response, command)) return response;
+      // Skip a late response to an earlier request that had timed out.
+      if (isResponseTo(response, command, sequence)) return response;
     }
   } catch {
     // Treat transfer errors as no-data; the caller may retry.
@@ -154,6 +155,7 @@ export async function sendCmd(
 async function readMultipleChunks(
   device: ClaimedDevice,
   command: number,
+  sequence: number,
   readSize: number
 ): Promise<Uint8Array | null> {
   const chunks: Uint8Array[] = [];
@@ -178,8 +180,8 @@ async function readMultipleChunks(
         attempt === 0 ? 5000 : 3000
       );
       if (!chunk || chunk.length === 0) break;
-      // Skip a late response to an earlier command that had timed out.
-      if (chunks.length === 0 && !isResponseTo(chunk, command)) continue;
+      // Skip a late response to an earlier request that had timed out.
+      if (chunks.length === 0 && !isResponseTo(chunk, command, sequence)) continue;
 
       chunks.push(chunk);
       totalBytes += chunk.length;

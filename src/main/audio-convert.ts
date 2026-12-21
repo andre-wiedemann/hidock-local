@@ -1,7 +1,18 @@
 import { spawn } from 'node:child_process';
 import { ffmpegStatic } from './ffmpeg.js';
 
-/** Convert an Ogg Opus recording to 64 kb/s CBR MP3 with the bundled ffmpeg. */
+const MP3_BYTES_PER_SEC = 64_000 / 8;
+
+/** Length of an Ogg Opus stream: its last page holds the end position in 48 kHz samples. */
+function opusDurationSec(ogg: Uint8Array): number {
+  const buf = Buffer.from(ogg.buffer, ogg.byteOffset, ogg.byteLength);
+  return Number(buf.readBigInt64LE(buf.lastIndexOf('OggS') + 6)) / 48_000;
+}
+
+/**
+ * Convert an Ogg Opus recording to 64 kb/s CBR MP3 with the bundled ffmpeg.
+ * Rejects if any part of the recording can't be decoded.
+ */
 export function oggToMp3(ogg: Uint8Array): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     if (!ffmpegStatic) {
@@ -26,8 +37,17 @@ export function oggToMp3(ogg: Uint8Array): Promise<Uint8Array> {
     proc.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
     proc.on('error', reject);
     proc.on('close', (code) => {
-      if (code === 0 && out.length > 0) resolve(Buffer.concat(out));
-      else reject(new Error(`MP3 conversion failed: ${stderr.trim() || `ffmpeg exited with code ${code}`}`));
+      const fail = (reason: string): void => reject(new Error(`MP3 conversion failed: ${reason}`));
+      // ffmpeg skips damaged parts and still exits 0, leaving a shorter file.
+      // It logs most damage, but not a missing page, so check the length too.
+      if (code !== 0 || stderr) return fail(stderr.trim() || `ffmpeg exited with code ${code}`);
+      const mp3 = Buffer.concat(out);
+      const expected = opusDurationSec(ogg);
+      const actual = mp3.length / MP3_BYTES_PER_SEC;
+      if (actual < expected - 0.1) {
+        return fail(`got ${actual.toFixed(1)} s of audio, expected ${expected.toFixed(1)} s`);
+      }
+      resolve(mp3);
     });
     // ffmpeg closing stdin early surfaces through its exit code instead.
     proc.stdin.on('error', () => {});

@@ -14,10 +14,17 @@ export interface FetchVerifiedOptions {
   onProgress?: (received: number, total: number) => void;
 }
 
+export async function sha256File(path: string, signal?: AbortSignal): Promise<string> {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(path), hash, { signal });
+  return hash.digest('hex');
+}
+
 /**
  * Download `url` to `dest` and return its size. Writes to `<dest>.partial`
  * and renames only once the checksum matches, so `dest` never holds an
- * incomplete or corrupted file.
+ * incomplete, corrupted or cancelled download. Callers must not run two
+ * downloads to the same `dest` at once.
  */
 export async function fetchVerified(opts: FetchVerifiedOptions): Promise<number> {
   const { url, dest, sha256, signal, onProgress } = opts;
@@ -52,12 +59,11 @@ export async function fetchVerified(opts: FetchVerifiedOptions): Promise<number>
     );
 
     // Hash what is on disk, not what passed through: the write is what broke.
-    const hash = createHash('sha256');
-    await pipeline(createReadStream(partial), hash);
-    const actual = hash.digest('hex');
+    const actual = await sha256File(partial, signal);
     if (actual !== sha256) {
       throw new Error(`Checksum mismatch for ${url}: got ${actual}, expected ${sha256}`);
     }
+    signal?.throwIfAborted();
     await rename(partial, dest);
     return received;
   } catch (err) {

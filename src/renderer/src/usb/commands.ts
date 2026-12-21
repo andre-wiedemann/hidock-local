@@ -15,6 +15,7 @@ import {
   resetSequence,
   sendCmd
 } from './protocol.js';
+import { exclusive } from './exclusive.js';
 import { FrameCollector } from './frames.js';
 import { readIn } from './in-reader.js';
 import {
@@ -61,15 +62,17 @@ function bcdEncodeNow(d: Date = new Date()): Uint8Array {
  * from sqidx=1 just like the vendor app.
  */
 export async function runInitSequence(device: ClaimedDevice): Promise<void> {
-  resetSequence();
-  const opts = { readSize: 4096, timeoutMs: 2000 };
-  await sendCmd(device, CMD_QUERY_DEVICE_INFO, null, opts);
-  await sendCmd(device, CMD_QUERY_DEVICE_TIME, null, opts);
-  await sendCmd(device, CMD_SET_DEVICE_TIME, bcdEncodeNow(), opts);
-  await sendCmd(device, CMD_GET_SETTINGS, null, opts);
-  await sendCmd(device, CMD_GET_RECORDING_QUALITY, null, opts);
-  await sendCmd(device, CMD_READ_CARD_INFO, null, opts);
-  await sendCmd(device, CMD_GET_BATTERY_STATUS, null, opts);
+  await exclusive(device, async () => {
+    resetSequence();
+    const opts = { readSize: 4096, timeoutMs: 2000 };
+    await sendCmd(device, CMD_QUERY_DEVICE_INFO, null, opts);
+    await sendCmd(device, CMD_QUERY_DEVICE_TIME, null, opts);
+    await sendCmd(device, CMD_SET_DEVICE_TIME, bcdEncodeNow(), opts);
+    await sendCmd(device, CMD_GET_SETTINGS, null, opts);
+    await sendCmd(device, CMD_GET_RECORDING_QUALITY, null, opts);
+    await sendCmd(device, CMD_READ_CARD_INFO, null, opts);
+    await sendCmd(device, CMD_GET_BATTERY_STATUS, null, opts);
+  });
 }
 
 /** List recordings on the device, sorted latest-first. */
@@ -78,11 +81,8 @@ export async function listFiles(device: ClaimedDevice): Promise<ParsedFileEntry[
   // counter the init sequence already advanced. Hard-coding seq=14
   // (the legacy compat behavior) collides with init's seq=1-7 and
   // appears to put the device into the truncated-response state.
-  const response = await sendCmd(
-    device,
-    CMD_QUERY_FILE_LIST,
-    null,
-    { multiChunk: true, readSize: 32768 }
+  const response = await exclusive(device, () =>
+    sendCmd(device, CMD_QUERY_FILE_LIST, null, { multiChunk: true, readSize: 32768 })
   );
   if (!response || response.length <= 12) return [];
 
@@ -107,7 +107,7 @@ export async function listFiles(device: ClaimedDevice): Promise<ParsedFileEntry[
 export async function getStorageInfo(
   device: ClaimedDevice
 ): Promise<StorageCapacity | null> {
-  const response = await sendCmd(device, CMD_READ_CARD_INFO);
+  const response = await exclusive(device, () => sendCmd(device, CMD_READ_CARD_INFO));
   if (!response || response.length < 16) return null;
   return tryInterpretStorage(response.slice(12));
 }
@@ -116,7 +116,7 @@ export async function getStorageInfo(
 export async function getBatteryStatus(
   device: ClaimedDevice
 ): Promise<BatteryStatus | null> {
-  const response = await sendCmd(device, CMD_GET_BATTERY_STATUS);
+  const response = await exclusive(device, () => sendCmd(device, CMD_GET_BATTERY_STATUS));
   if (!response || response.length < 18) return null;
   return tryInterpretBattery(response.slice(12));
 }
@@ -148,10 +148,18 @@ export interface DownloadOptions {
  * Throws rather than returning a partial file if the download is stopped, or
  * ends before `expectedSize` bytes arrived.
  */
-export async function downloadFile(
+export function downloadFile(
   device: ClaimedDevice,
   filename: string,
   options: DownloadOptions = {}
+): Promise<Uint8Array> {
+  return exclusive(device, () => transferFile(device, filename, options));
+}
+
+async function transferFile(
+  device: ClaimedDevice,
+  filename: string,
+  options: DownloadOptions
 ): Promise<Uint8Array> {
   // The device expects a GET_SETTINGS request before each transfer. It
   // doesn't always answer, so the response is ignored.

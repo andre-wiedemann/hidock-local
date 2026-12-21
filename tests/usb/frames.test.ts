@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { FrameCollector } from '../../src/renderer/src/usb/frames';
+import { FrameCollector, isResponseTo } from '../../src/renderer/src/usb/frames';
+import {
+  GET_SETTINGS_RESPONSE,
+  TRANSFER_BODY_START,
+  TRANSFER_HEADER
+} from '../fixtures/device-capture';
 import { frame } from './fake-device';
 
 const CMD = 0x0005;
@@ -9,6 +14,23 @@ function collect(chunks: Uint8Array[]): number[] {
   const collector = new FrameCollector(CMD, SEQ);
   return chunks.flatMap((c) => collector.push(c)).flatMap((b) => Array.from(b));
 }
+
+describe('captured device responses', () => {
+  it('matches a response to its own request only', () => {
+    expect(isResponseTo(GET_SETTINGS_RESPONSE, 0x000b, 11)).toBe(true);
+    expect(isResponseTo(GET_SETTINGS_RESPONSE, 0x000b, 10)).toBe(false);
+    expect(isResponseTo(GET_SETTINGS_RESPONSE, 0x0010, 11)).toBe(false);
+  });
+
+  it('extracts a transfer body that follows a settings response', () => {
+    const body = new Uint8Array(8180);
+    body.set(TRANSFER_BODY_START);
+    const bodies = new FrameCollector(0x0005, 12).push(
+      new Uint8Array([...GET_SETTINGS_RESPONSE, ...TRANSFER_HEADER, ...body])
+    );
+    expect(bodies).toEqual([body]);
+  });
+});
 
 describe('FrameCollector', () => {
   const stream = new Uint8Array([

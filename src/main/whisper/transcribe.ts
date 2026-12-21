@@ -29,6 +29,8 @@ import {
 } from '../../shared/whisper.js';
 import { ffmpegStatic } from '../ffmpeg.js';
 import { findWhisperBinary } from './binary.js';
+import { findEntry } from './catalog.js';
+import { sha256File } from './fetch-verified.js';
 import { isModelDownloaded, modelPath } from './models.js';
 
 type ProgressEmitter = (progress: TranscribeProgress) => void;
@@ -241,7 +243,8 @@ export async function transcribe(
   if (!existsSync(req.audioPath)) {
     throw err('AUDIO_MISSING', `Audio file not found: ${req.audioPath}`);
   }
-  if (!isModelDownloaded(req.modelName)) {
+  const model = findEntry(req.modelName);
+  if (!model || !isModelDownloaded(req.modelName)) {
     throw err(
       'MODEL_MISSING',
       `Model not downloaded: ${req.modelName}. Pick + download one in Settings → Models.`
@@ -254,6 +257,15 @@ export async function transcribe(
 
   try {
     emit({ requestId: req.requestId, phase: 'preparing', percent: 0 });
+
+    // Versions up to 0.2.1 could save corrupted models, which crash
+    // whisper-cli. Hashing takes seconds even for the largest one. This is a
+    // real Error because IPC turns plain objects into "[object Object]".
+    if ((await sha256File(modelPath(model.name))) !== model.sha256) {
+      throw new Error(
+        `The ${model.displayName} model file is damaged. Delete it in the Transcription panel and download it again.`
+      );
+    }
 
     // 2. Probe duration (best-effort — used to compute decode % only).
     const durationSec = await probeDurationSec(req.audioPath);

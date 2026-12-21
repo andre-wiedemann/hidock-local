@@ -17,13 +17,15 @@ const HEADER_LEN = 12;
 // magic inside leftover body bytes rather than at a real header.
 const MAX_BODY_LEN = 64 * 1024;
 
-/** True if `data` starts with a frame header for `command`. */
-export function isResponseTo(data: Uint8Array, command: number): boolean {
+/** True if `data` starts with a frame answering the given request. */
+export function isResponseTo(data: Uint8Array, command: number, sequence: number): boolean {
+  if (data.length < HEADER_LEN) return false;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   return (
-    data.length >= HEADER_LEN &&
     data[0] === PROTOCOL_MAGIC[0] &&
     data[1] === PROTOCOL_MAGIC[1] &&
-    ((data[2] << 8) | data[3]) === command
+    view.getUint16(2) === command &&
+    view.getUint32(4) === sequence
   );
 }
 
