@@ -44,7 +44,7 @@ export function dayLabel(yyyymmdd: string): string {
   });
 }
 
-/** Renames `.hda` → `.mp3` if the user opted in. The payload is the same MP3 bytes either way. */
+/** Renames `.hda` → `.mp3` if the user opted in. */
 export function applyExtensionPreference(name: string, useMp3: boolean): string {
   return useMp3 ? name.replace(/\.hda$/i, '.mp3') : name;
 }

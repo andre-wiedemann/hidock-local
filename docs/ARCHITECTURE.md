@@ -46,8 +46,10 @@ src/renderer/src/
 ├── downloader.ts           Orchestrates single + batch + ZIP download flows
 ├── usb/
 │   ├── transport.ts        Open / claim / close / pairing
-│   ├── protocol.ts         buildCommandPacket, sendCommand, constants
-│   ├── parsers.ts          File-list, storage-info, chunk-stripper (PURE)
+│   ├── protocol.ts         buildCommand, sendCmd, command codes
+│   ├── in-reader.ts        Timeout-safe reads from the IN endpoint
+│   ├── frames.ts           Splits the IN byte stream into frames (PURE)
+│   ├── parsers.ts          File-list, storage-info, battery (PURE)
 │   └── commands.ts         Higher-level: listFiles, downloadFile, getStorage
 ├── whisper/
 │   ├── api.ts              Typed window.hidock.whisper accessor
@@ -138,7 +140,7 @@ This is simpler than a framework for an app this size, and keeps the renderer bu
    - **No, single file** → `downloadSingle(file)` (no ZIP path).
    - **No, multiple files** → in-memory JSZip path.
 4. For each file, `downloader.pullBytes(file)` calls `usb/commands.downloadFile(...)`.
-5. `usb/commands.ts` runs the prep handshake, sends the command, and reads chunks. Every chunk goes through `parsers.stripChunkHeader` before being accumulated.
+5. `usb/commands.ts` runs the prep handshake, sends the command, and reads chunks. Every chunk goes through `frames.FrameCollector`, and the total is checked against the size from the file list.
 6. The accumulated `Uint8Array` becomes a `Blob`, which `ui/saved-files-panel.presentSaveableBlob` either writes to disk (via the dirHandle) or surfaces as a download link.
 7. `markSaved(filename)` updates `state.savedFiles` and `localStorage`.
 

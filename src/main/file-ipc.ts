@@ -11,12 +11,14 @@
 //   dialog:choose-directory     handle → string | null
 //   fs:write-file               handle → void
 //   fs:path-exists              handle → boolean
+//   audio:ogg-to-mp3            handle → Uint8Array
 //   fs:list-dir                 handle → string[]   (for saved-file scan)
 
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { oggToMp3 } from './audio-convert.js';
 
 interface ChooseDirArgs {
   defaultPath?: string;
@@ -53,6 +55,11 @@ export function registerFileIpc(): void {
       const fullPath = join(args.dirPath, args.fileName);
       await writeFile(fullPath, Buffer.from(args.bytes));
     }
+  );
+
+  ipcMain.handle(
+    'audio:ogg-to-mp3',
+    async (_event, bytes: ArrayBuffer): Promise<Uint8Array> => oggToMp3(Buffer.from(bytes))
   );
 
   ipcMain.handle('fs:path-exists', (_event, path: string): boolean => {

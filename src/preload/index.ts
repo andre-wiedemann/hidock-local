@@ -77,6 +77,13 @@ const fsApi = {
   }
 };
 
+const audioApi = {
+  /** Convert an Ogg Opus recording to MP3. Rejects if ffmpeg can't decode it. */
+  oggToMp3(bytes: ArrayBuffer): Promise<Uint8Array> {
+    return ipcRenderer.invoke('audio:ogg-to-mp3', bytes);
+  }
+};
+
 const api = {
   platform: process.platform,
   version: process.env['npm_package_version'] ?? '0.0.0',
@@ -88,6 +95,7 @@ const api = {
   getPathForFile(file: File): string {
     return webUtils.getPathForFile(file);
   },
+  audio: audioApi,
   fs: fsApi,
   whisper: whisperApi
 };

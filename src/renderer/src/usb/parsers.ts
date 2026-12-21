@@ -147,34 +147,6 @@ export function tryInterpretStorage(payload: Uint8Array): StorageCapacity | null
 }
 
 /**
- * Strip the 12-byte protocol header from a download chunk if present.
- *
- * The HiDock frames each download chunk as a 12-byte header
- * (`12 34 00 05 00 00 00 59 00 00 1f f4` — `0x1ff4` = 8180 = payload length)
- * followed by 8180 bytes of MP3. Earlier code only stripped this from the
- * first chunk, leaving 12 bytes of garbage every 8192 bytes throughout the
- * file. That destroys MP3 framing and pushes entropy to ~7.77/8 — leading
- * the broken files to be misdiagnosed as "encrypted HDA".
- *
- * Used by tests + as a sanity helper. The download path uses
- * `stripAllProtocolHeaders` over the assembled stream instead, which is
- * resilient to any chunk-fragmentation behavior the underlying WebUSB
- * implementation might exhibit.
- */
-export function stripChunkHeader(chunk: Uint8Array): Uint8Array {
-  if (
-    chunk.length >= 12 &&
-    chunk[0] === 0x12 &&
-    chunk[1] === 0x34 &&
-    chunk[2] === 0x00 &&
-    chunk[3] === 0x05
-  ) {
-    return chunk.slice(12);
-  }
-  return chunk;
-}
-
-/**
  * Strip 12-byte chunk headers from an assembled FILE_LIST response.
  * The device fragments the file list across multiple "chunks", each
  * prefixed with `12 34 00 04 <seq:4> <bodyLen:4>`. The first such
@@ -182,9 +154,7 @@ export function stripChunkHeader(chunk: Uint8Array): Uint8Array {
  * `.slice(12)`); the rest get spliced INTO the data — including
  * mid-filename for the unlucky record straddling a chunk boundary.
  *
- * Unlike the download-chunk version this one matches by cmd code
- * only (0x12 0x34 0x00 0x04) — body length and sequence vary per
- * chunk and we don't know them up-front. False-positive risk on
+ * Matches by cmd code only (0x12 0x34 0x00 0x04). False-positive risk on
  * random bytes is ~1/2³² per offset; negligible against 12 KB.
  */
 export function stripFileListChunkHeaders(payload: Uint8Array): Uint8Array {
@@ -210,47 +180,6 @@ export function stripFileListChunkHeaders(payload: Uint8Array): Uint8Array {
   if (lastEnd < payload.length) {
     out.set(payload.subarray(lastEnd), outIdx);
     outIdx += payload.length - lastEnd;
-  }
-  return out.slice(0, outIdx);
-}
-
-/**
- * Strip every 12-byte protocol header found in an assembled download
- * stream. Matches the full 12-byte signature
- * `12 34 00 05 00 00 00 59 00 00 1f f4` (cmd id + magic length 0x1ff4),
- * which is unique enough that random MP3 collisions are negligible.
- *
- * This runs once on the concatenated raw bytes — it doesn't matter whether
- * the WebUSB transport returned each device-side chunk in one or many
- * transferIn calls, or whether some buffer offset weirdness moved the
- * magic off the start of a chunk view. We just sweep the whole buffer.
- */
-export function stripAllProtocolHeaders(raw: Uint8Array): Uint8Array {
-  const out = new Uint8Array(raw.length);
-  let outIdx = 0;
-  let lastEnd = 0;
-  let i = 0;
-  while (i <= raw.length - 12) {
-    if (
-      raw[i] === 0x12 && raw[i + 1] === 0x34 &&
-      raw[i + 2] === 0x00 && raw[i + 3] === 0x05 &&
-      raw[i + 7] === 0x59 && raw[i + 10] === 0x1f && raw[i + 11] === 0xf4
-    ) {
-      // Copy everything between the last header (or start) and this one.
-      if (i > lastEnd) {
-        out.set(raw.subarray(lastEnd, i), outIdx);
-        outIdx += i - lastEnd;
-      }
-      i += 12;
-      lastEnd = i;
-    } else {
-      i++;
-    }
-  }
-  // Trailing bytes after the last header.
-  if (lastEnd < raw.length) {
-    out.set(raw.subarray(lastEnd), outIdx);
-    outIdx += raw.length - lastEnd;
   }
   return out.slice(0, outIdx);
 }

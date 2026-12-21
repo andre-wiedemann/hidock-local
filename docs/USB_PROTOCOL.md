@@ -100,54 +100,37 @@ After the 12-byte response header, the body is a stream of variable-length recor
 
 Pull a single recording's bytes off the device.
 
-**Step 1: prep handshake.** Send this exact 12-byte sequence first:
+**Step 1: prep request.** Send `GET_SETTINGS` (command `0x000B`, empty body) first:
 
 ```
-TX: 12 34 00 0B 00 00 00 58 00 00 00 00
+TX: 12 34 00 0B <seq:4> 00 00 00 00
 ```
 
-The device may or may not reply — read with a short timeout (1s) and discard whatever comes back. The handshake itself is what matters.
+The device may or may not reply. Wait up to 1s; the reply itself isn't needed.
 
 **Step 2: wait ~100 ms** for the device to settle.
 
-**Step 3: send the download command** with the filename as payload:
+**Step 3: send the download command** with the filename as body:
 
 ```
-TX:  12 34 00 05 00 00 00 59 00 00 00 LL <filename bytes>
-     │  │  │  │  │  │  │  │  │  │  │  │
-     │  │  │  │  └──────────────┘  │  └─ filename length (1 byte)
-     │  │  │  │   zero padding     │
-     │  │  │  │                    │
-     │  │  │  └─ SUBCMD_DOWNLOAD_FILE
-     │  │  └─── CMD_GROUP_SYSTEM
-     │  │
-     └──┴──── Magic
+TX:  12 34 00 05 <seq:4> <filename length:4> <filename bytes>
 ```
 
-**Step 4: read the response in 8192-byte chunks.** Each chunk is framed:
+Both 4-byte fields are big-endian. `seq` is the per-session counter described in [`PROTOCOL_RE_NOTES.md`](PROTOCOL_RE_NOTES.md).
+
+**Step 4: read the response frames.** The file arrives as a run of frames:
 
 ```
-[12-byte protocol header]  +  [up to 8180 bytes of payload]
+12 34 00 05 <seq:4> <body length:4>  +  body
 ```
 
-The header is always:
+- `seq` echoes the request. Use it to discard leftover frames from an earlier, stopped download.
+- The body length is `00 00 1F F4` (8180) on every frame **except the last**, which carries the remainder (e.g. `00 00 1E C9`). Match headers by that length field, not by a fixed 12-byte pattern, or the last header ends up inside the audio.
+- Frame boundaries don't have to line up with `transferIn` boundaries. Treat the endpoint as a byte stream.
 
-```
-12 34 00 05 00 00 00 59 00 00 1F F4
-                                ^^^^^
-                                0x1FF4 = 8180 = payload length
-```
+**Stop condition:** the bodies add up to exactly the size given in the file list (§4.2). Fewer bytes means the download is incomplete. If the size is unknown, stop after three consecutive empty or timed-out reads.
 
-**You must strip these 12 bytes from every chunk, not just the first.**
-
-The payload, once concatenated, is plain MP3 (MPEG-1 Layer III, 48 kHz mono, 96 kbps). Each file ends with a 16-byte ASCII trailer `HiDockVM\0\0\0\0\0\0\0\0` — leave it in or strip it; players ignore it.
-
-**Stop conditions** for the chunk-read loop:
-- Three consecutive empty / timed-out reads → done
-- Any read returning < 8192 bytes after a header strip → done
-- Hard cap (`MAX_CHUNKS = 500_000`) as belt-and-suspenders
-
-**Why the per-chunk header matters.** Earlier code that stripped only chunk #0 left 12 bytes of garbage every 8192 bytes throughout the output. Those embedded bytes destroyed the MP3 framing and pushed the file's entropy to ~7.77/8 — looking enough like ciphertext that older HiDock companion docs labeled the format "encrypted HDA". It isn't encrypted. It's just a download-loop bug.
+**Never abandon a `transferIn`.** WebUSB can't cancel one. A read that your code has given up on stays queued and swallows the next data the device sends. HiDock Local 0.2.1 and earlier left a 16384-byte read behind after listing files and a 512-byte read after the prep request, so every download lost its first 16896 raw bytes (16860 bytes of audio). Keep a timed-out read and await it again; see `in-reader.ts`.
 
 ### 3.4 Storage info — `0x00 0x10`, `param1 = 3`
 
@@ -203,10 +186,10 @@ N+27     1      Unknown byte
 
 | Filename                          | Size bytes (BE) | Decoded     | Actual on disk    |
 |-----------------------------------|-----------------|-------------|-------------------|
-| `2026Apr29-101546-Rec25.hda`      | `02 4E 7F 6C`   | 38,766,956  | 38,738,736 (±28K) |
-| `2026Apr29-124411-Rec26.hda`      | `0A 4C 49 CC`   | 172,771,788 | 173,024,740 (±253K) |
+| `2026Apr29-101546-Rec25.hda`      | `02 4E 7F 6C`   | 38,766,956  | 38,738,736 |
+| `2026Apr29-124411-Rec26.hda`      | `0A 4C 49 CC`   | 172,771,788 | 173,024,740 |
 
-The small discrepancy between reported size and on-disk size is the per-file MP3 trailer + frame alignment — within ±0.2%.
+The on-disk sizes above came from builds that lost or kept protocol bytes (§3.3). The reported size is the exact length of the recording, trailer included: three December 2026 recordings saved by 0.2.1 were each short of it by exactly the 16860 bytes that build lost.
 
 **Two filename schemes** are used by current firmware:
 
@@ -243,9 +226,14 @@ The `HIDOCK` magic at offset 16 is the anchor — verify it before trusting the 
 
 ## 5. File format on disk
 
-Files arrive named `*.hda`. Once you've stripped the per-chunk protocol headers (see §3.3), the bytes are **plain MP3** — MPEG-1 Layer III, 48 kHz mono, 96 kbps. Rename `.hda` → `.mp3` and any audio tool will open them.
+Files arrive named `*.hda`. Once you've removed the frame headers (see §3.3), the bytes are an ordinary audio file. Check the first four bytes to tell which kind:
 
-Each file ends with the 16-byte ASCII trailer `HiDockVM\0\0\0\0\0\0\0\0`. MP3 decoders ignore trailing garbage, so you don't have to strip it; this app leaves it in.
+| First bytes | Format | Seen on |
+|---|---|---|
+| `4F 67 67 53` (`OggS`) | Ogg Opus, mono, 20 ms packets, about 16 kb/s | recordings from November 2026 on |
+| anything else | MP3 (MPEG-1 Layer III, 48 kHz mono, 96 kbps) | recordings from April to October 2026 |
+
+Each file ends with a short trailer starting with the ASCII text `HiDockVM`, padded with zeros. Decoders ignore it, so you don't have to strip it.
 
 ---
 
@@ -253,12 +241,14 @@ Each file ends with the 16-byte ASCII trailer `HiDockVM\0\0\0\0\0\0\0\0`. MP3 de
 
 The canonical implementation of every command and parser in this document lives in `src/renderer/src/usb/`:
 
-- `protocol.ts` — `buildCommandPacket`, `sendCommand`, magic byte constants
+- `protocol.ts` — `buildCommand`, `sendCmd`, command codes
+- `in-reader.ts` — `readIn`, timeout-safe endpoint reads
+- `frames.ts` — `FrameCollector`, splits the byte stream into frames
 - `transport.ts` — pairing, open, claim, close
-- `parsers.ts` — `parseFileListResponse`, `tryInterpretStorage`, `stripChunkHeader`
+- `parsers.ts` — `parseFileListResponse`, `tryInterpretStorage`
 - `commands.ts` — `listFiles`, `getStorageInfo`, `downloadFile`
 
-Unit tests for the parsers live in `tests/parsers/`. They use real captured byte sequences from a live device, so if you're porting this protocol to a different stack, those fixtures plus this doc are enough.
+Unit tests for the parsers live in `tests/parsers/`, and for downloads in `tests/usb/`. The parser tests use real captured byte sequences from a live device, so if you're porting this protocol to a different stack, those fixtures plus this doc are enough.
 
 ---
 

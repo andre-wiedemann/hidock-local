@@ -1,5 +1,6 @@
 import { downloadFile } from '../usb/commands.js';
 import { state } from '../state.js';
+import { isOgg } from '../util/audio-format.js';
 import { formatBytes } from '../util/format.js';
 import { applyExtensionPreference } from '../util/filename.js';
 import { log } from './log.js';
@@ -60,7 +61,9 @@ async function loadAudioBytes(file: RecordingFile): Promise<{ bytes: Uint8Array;
   }
   if (!state.device) return null;
   log(`Preview: pulling ${file.name} from device…`, 'info');
-  const bytes = await downloadFile(state.device, file.name);
+  const bytes = await downloadFile(state.device, file.name, {
+    expectedSize: file.expectedSize
+  });
   return { bytes, source: 'device' };
 }
 
@@ -107,7 +110,8 @@ export async function previewFile(file: RecordingFile | undefined): Promise<void
       closePreview();
       return;
     }
-    const blob = new Blob([loaded.bytes as BlobPart], { type: 'audio/mpeg' });
+    const type = isOgg(loaded.bytes) ? 'audio/ogg' : 'audio/mpeg';
+    const blob = new Blob([loaded.bytes as BlobPart], { type });
 
     if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
     state.previewBlobUrl = URL.createObjectURL(blob);

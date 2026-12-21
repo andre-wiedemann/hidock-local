@@ -15,11 +15,16 @@ interface FsApi {
   readBinaryFile(path: string): Promise<ArrayBuffer | null>;
 }
 
+interface AudioApi {
+  oggToMp3(bytes: ArrayBuffer): Promise<Uint8Array>;
+}
+
 interface HidockGlobal {
   platform: string;
   version: string;
   /** Resolve a File (from FileSystemFileHandle) to an absolute disk path. */
   getPathForFile(file: File): string;
+  audio: AudioApi;
   fs: FsApi;
   whisper: WhisperApi;
 }

@@ -3,6 +3,8 @@ import {
   HIDOCK_P1_OUT_ENDPOINT,
   PROTOCOL_MAGIC
 } from '../../../shared/types.js';
+import { isResponseTo } from './frames.js';
+import { readIn } from './in-reader.js';
 
 // ─── 16-bit command codes (per HiNotes vendor JS) ───────────────────────
 // The header at bytes 2..3 is a single big-endian uint16, not separate
@@ -97,26 +99,6 @@ export function buildCommand(
   return packet;
 }
 
-/**
- * @deprecated Compatibility shim for callers that still pass
- * (cmd1, cmd2, param1, param2, body). Maps to buildCommand by
- * combining cmd1/cmd2 into a 16-bit code and using param1 (at the
- * low byte of the seq field) as the sequence number — preserves
- * the byte sequence the legacy callers expected for FILE_LIST etc.
- */
-export function buildCommandPacket(
-  cmd1: number,
-  cmd2: number,
-  param1 = 0,
-  _param2 = 0,
-  extraData: Uint8Array | null = null
-): Uint8Array {
-  const command = ((cmd1 & 0xff) << 8) | (cmd2 & 0xff);
-  // Use the legacy `param1` value as the sequence — the device tolerated
-  // hard-coded values like 0x0E because byte 7 is the seq-low byte.
-  return buildCommand(command, extraData, param1 & 0xff);
-}
-
 /** A USBDevice that's already open + claimed on interface 0. */
 export type ClaimedDevice = USBDevice;
 
@@ -147,101 +129,58 @@ export async function sendCmd(
   await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, packet as BufferSource);
 
   if (opts.multiChunk) {
-    return readMultipleChunks(device, readSize);
+    return readMultipleChunks(device, command, readSize);
   }
 
+  const deadline = Date.now() + timeoutMs;
   try {
-    const result = await raceTimeout(
-      device.transferIn(HIDOCK_P1_IN_ENDPOINT, readSize),
-      timeoutMs
-    );
-    if (result.data && result.data.byteLength > 0) {
-      return new Uint8Array(
-        result.data.buffer,
-        result.data.byteOffset,
-        result.data.byteLength
-      ).slice();
+    for (;;) {
+      const response = await readIn(
+        device,
+        HIDOCK_P1_IN_ENDPOINT,
+        readSize,
+        Math.max(0, deadline - Date.now())
+      );
+      if (!response) return null;
+      // Skip a late response to an earlier command that had timed out.
+      if (isResponseTo(response, command)) return response;
     }
   } catch {
-    // Treat timeouts as no-data; the caller may retry.
+    // Treat transfer errors as no-data; the caller may retry.
+    return null;
   }
-  return null;
-}
-
-/**
- * Send a command and read the response from the IN endpoint.
- *
- * For the file-list command we read multiple chunks because the response can
- * span 32 KB. For everything else we do a single read with a short timeout
- * and fall back to `null` on timeout — the caller decides if that's an error.
- */
-export async function sendCommand(
-  device: ClaimedDevice,
-  cmd1: number,
-  cmd2: number,
-  param1 = 0,
-  param2 = 0,
-  extraData: Uint8Array | null = null,
-  opts: SendCommandOpts = {}
-): Promise<Uint8Array | null> {
-  const readSize = opts.readSize ?? 512;
-  const timeoutMs = opts.timeoutMs ?? 3000;
-
-  const packet = buildCommandPacket(cmd1, cmd2, param1, param2, extraData);
-  await device.transferOut(HIDOCK_P1_OUT_ENDPOINT, packet as BufferSource);
-
-  if (opts.multiChunk) {
-    return readMultipleChunks(device, readSize);
-  }
-
-  try {
-    const result = await raceTimeout(
-      device.transferIn(HIDOCK_P1_IN_ENDPOINT, readSize),
-      timeoutMs
-    );
-    if (result.data && result.data.byteLength > 0) {
-      return new Uint8Array(
-        result.data.buffer,
-        result.data.byteOffset,
-        result.data.byteLength
-      ).slice();
-    }
-  } catch {
-    // Treat timeouts as no-data; the caller may retry.
-  }
-  return null;
 }
 
 async function readMultipleChunks(
   device: ClaimedDevice,
+  command: number,
   readSize: number
 ): Promise<Uint8Array | null> {
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
-  // Each transferIn pulls up to 16 KB. 32 attempts × 16 KB = 512 KB ceiling
-  // — matches readSize=131072 (file list) with margin for short reads.
+  // Always a whole number of USB packets: the read left over at the end of
+  // the response is reused by the next command, and an odd size would overflow.
+  const TRANSFER_SIZE = 16384;
+  // 32 attempts × 16 KB = 512 KB ceiling, with margin for short reads.
   const MAX_ATTEMPTS = 32;
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (totalBytes >= readSize) break;
-    const remaining = Math.min(readSize - totalBytes, 16384);
     try {
       // First read gets a longer window because the device may take a
       // beat to assemble the response. Subsequent reads use 3s — the
       // older 1s budget would cut off mid-list when the device's flash
       // scan paused, dropping tail entries silently.
-      const result = await raceTimeout(
-        device.transferIn(HIDOCK_P1_IN_ENDPOINT, remaining),
+      const chunk = await readIn(
+        device,
+        HIDOCK_P1_IN_ENDPOINT,
+        TRANSFER_SIZE,
         attempt === 0 ? 5000 : 3000
       );
+      if (!chunk || chunk.length === 0) break;
+      // Skip a late response to an earlier command that had timed out.
+      if (chunks.length === 0 && !isResponseTo(chunk, command)) continue;
 
-      if (!result.data || result.data.byteLength === 0) break;
-
-      const chunk = new Uint8Array(
-        result.data.buffer,
-        result.data.byteOffset,
-        result.data.byteLength
-      ).slice();
       chunks.push(chunk);
       totalBytes += chunk.length;
 
@@ -250,7 +189,7 @@ async function readMultipleChunks(
       // queued up. Rely on timeouts and the empty-data branch above to
       // detect the actual end of the response.
     } catch {
-      // Timeout — treat as end-of-response.
+      // Transfer error — treat as end-of-response.
       break;
     }
   }
@@ -263,44 +202,4 @@ async function readMultipleChunks(
     offset += chunk.length;
   }
   return out;
-}
-
-function raceTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error('timeout')), ms)
-    )
-  ]);
-}
-
-/**
- * Discard any bytes still queued on the device's IN endpoint from
- * previous commands. We've observed that small (< response-size) reads
- * leave trailing data in the buffer; the next command's response then
- * gets queued *behind* those stale bytes, our short read pulls only the
- * leftovers, and the real response times out.
- *
- * Call this before any sendCommand sequence whose response correctness
- * depends on a clean buffer (storage info, file list).
- */
-export async function drainInEndpoint(
-  device: ClaimedDevice,
-  budgetMs = 500
-): Promise<number> {
-  let drained = 0;
-  const deadline = Date.now() + budgetMs;
-  while (Date.now() < deadline) {
-    try {
-      const result = await raceTimeout(
-        device.transferIn(HIDOCK_P1_IN_ENDPOINT, 16384),
-        50
-      );
-      if (!result.data || result.data.byteLength === 0) break;
-      drained += result.data.byteLength;
-    } catch {
-      break;
-    }
-  }
-  return drained;
 }
